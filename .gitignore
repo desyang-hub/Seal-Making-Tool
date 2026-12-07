@@ -24,3 +24,6 @@ logs/
 .idea/
 .DS_Store
 Thumbs.db
+
+# 其他
+assets/

@@ -1,22 +1,25 @@
 # -*- coding: utf-8 -*-
 """按比例把印章合成数据集划分为 train / val / test。
 
-输入目录（``synthesize_dataset.py`` / ``synthesize_dataset_v1.py`` 的输出）::
+输入目录（``synthesize_dataset.py`` / ``synthesize_dataset_v1.py`` /
+``synthesize_dataset_v2.py`` 的输出）::
 
     dataset/
     ├── images/000000.png   带章合成图
     ├── masks/000000.png    GT 掩膜
-    └── clean/000000.png    干净文档
+    ├── clean/000000.png    干净文档
+    └── boxes/000000.txt    可选，v2 的 YOLO bbox 标签
 
 输出（默认 ``dataset_split/``，目录结构与输入一致）::
 
     dataset_split/
-    ├── train/{images,masks,clean}
-    ├── val/{images,masks,clean}
-    └── test/{images,masks,clean}
+    ├── train/{images,masks,clean[,boxes]}
+    ├── val/{images,masks,clean[,boxes]}
+    └── test/{images,masks,clean[,boxes]}
 
 划分按样本（同名的 images/masks/clean 视为一个样本），用固定 seed 打乱后
-按 7:1:2 切分，保证可复现；三份数据互不重叠。
+按 7:1:2 切分，保证可复现；三份数据互不重叠。``boxes/`` 是可选子目录：
+存在时按同名 stem 一起迁移；某个样本缺少 bbox 时只跳过该 bbox，不影响样本划分。
 
 用法::
 
@@ -41,18 +44,20 @@ import shutil
 from typing import Dict, List, Optional, Sequence, Tuple
 
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
+BOX_EXTS = (".txt",)
 SPLIT_NAMES = ("train", "val", "test")
 SUBDIRS = ("images", "masks", "clean")
+OPTIONAL_SUBDIRS = ("boxes",)
 
 
-def _list_files(directory: str) -> Dict[str, str]:
+def _list_files(directory: str, exts: Sequence[str] = IMAGE_EXTS) -> Dict[str, str]:
     """返回 {文件名主干: 完整路径}。"""
     files: Dict[str, str] = {}
     if not os.path.isdir(directory):
         return files
     for name in sorted(os.listdir(directory)):
         stem, ext = os.path.splitext(name)
-        if ext.lower() in IMAGE_EXTS:
+        if ext.lower() in exts:
             files[stem] = os.path.join(directory, name)
     return files
 
@@ -108,8 +113,15 @@ def split_dataset(
     if abs(r_train + r_val + r_test - 1.0) > 1e-6 or min(r_train, r_val, r_test) < 0:
         raise ValueError("ratios 需非负且和为 1，当前为 {}".format(ratios))
 
-    source: Dict[str, Dict[str, str]] = {sub: _list_files(os.path.join(dataset_dir, sub)) for sub in SUBDIRS}
+    source: Dict[str, Dict[str, str]] = {
+        sub: _list_files(os.path.join(dataset_dir, sub)) for sub in SUBDIRS
+    }
+    for sub in OPTIONAL_SUBDIRS:
+        source[sub] = _list_files(os.path.join(dataset_dir, sub), BOX_EXTS)
+
     present_subs = [sub for sub in SUBDIRS if source[sub]]
+    present_optional = [sub for sub in OPTIONAL_SUBDIRS if source[sub]]
+    all_subs = present_subs + present_optional
     if "images" not in present_subs or "masks" not in present_subs:
         raise ValueError("数据集目录需包含 images/ 与 masks/ 子目录: {}".format(dataset_dir))
 
@@ -152,11 +164,12 @@ def split_dataset(
     }
 
     for split in SPLIT_NAMES:
-        for sub in present_subs:
+        for sub in all_subs:
             os.makedirs(os.path.join(output_dir, split, sub), exist_ok=True)
 
     stats: Dict[str, int] = {}
     used: Dict[str, int] = {"copy": 0, "hardlink": 0, "symlink": 0}
+    optional_missing: Dict[str, int] = {sub: 0 for sub in present_optional}
 
     for split in SPLIT_NAMES:
         subset = subsets[split]
@@ -164,6 +177,13 @@ def split_dataset(
         for i, stem in enumerate(subset, 1):
             for sub in present_subs:
                 src = source[sub][stem]
+                dst = os.path.join(output_dir, split, sub, os.path.basename(src))
+                used[_transfer(src, dst, mode)] += 1
+            for sub in present_optional:
+                src = source[sub].get(stem)
+                if src is None:
+                    optional_missing[sub] += 1
+                    continue
                 dst = os.path.join(output_dir, split, sub, os.path.basename(src))
                 used[_transfer(src, dst, mode)] += 1
             if verbose and (i % 500 == 0 or i == total):
@@ -179,7 +199,10 @@ def split_dataset(
         "splits": stats,
         "skipped": skipped,
         "files": used,
-        "subdirs": present_subs,
+        "subdirs": all_subs,
+        "required_subdirs": present_subs,
+        "optional_subdirs": present_optional,
+        "optional_missing": optional_missing,
         "seed": seed,
         "ratios": (r_train, r_val, r_test),
     }
@@ -223,6 +246,10 @@ def main() -> None:
         print("跳过 {} 个缺少配对文件的样本".format(len(summary["skipped"])))
         for item in summary["skipped"][:5]:
             print("  {} 缺少 {}".format(item["stem"], "/".join(item["missing"])))
+    optional_missing = summary.get("optional_missing") or {}
+    for sub, count in optional_missing.items():
+        if count:
+            print("可选子目录 {} 缺少 {} 个同名文件（不影响样本划分）".format(sub, count))
 
 
 if __name__ == "__main__":

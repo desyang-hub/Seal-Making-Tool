@@ -8,6 +8,7 @@
 | [`seal_removal.py`](seal_removal.py) | 检测红色印章并用文档背景色（或周围像素）填补，支持文件夹批处理 |
 | [`synthesize_dataset.py`](synthesize_dataset.py) | 线性加深（Linear Burn）版数据集合成，保留背景黑字 |
 | [`synthesize_dataset_v1.py`](synthesize_dataset_v1.py) | 百分比（Alpha）融合版数据集合成，印章会覆盖背景文字 |
+| [`synthesize_dataset_v2.py`](synthesize_dataset_v2.py) | 颜色/墨量解耦版：更真实的印泥覆盖、按印章尺寸裁剪融合与文档域增强 |
 | [`split_dataset.py`](split_dataset.py) | 按比例把数据集划分为 train / val / test |
 
 ## 目录结构
@@ -18,6 +19,7 @@
 ├── seal_removal.py          # 印章去除（单图 + 批量）
 ├── synthesize_dataset.py     # 合成数据集：线性加深版
 ├── synthesize_dataset_v1.py  # 合成数据集：百分比融合版
+├── synthesize_dataset_v2.py  # 合成数据集：颜色/墨量解耦版
 ├── split_dataset.py          # 数据集划分 train/val/test
 └── README.md
 ```
@@ -101,20 +103,23 @@ python seal_removal.py input -o output --mode color --dilate 2 --save-mask
 
 ### 3. 合成数据集
 
-提供两种融合方式，流程完全一致，只有“印章与文档如何叠加”不同：
+提供三种合成方式。前两种流程完全一致，只有“印章与文档如何叠加”不同；v2 在 v1 基础上把颜色与墨量解耦，并加入按印章尺寸裁剪融合与文档域增强：
 
 | 版本 | 融合公式 | 背景黑字表现 |
 | --- | --- | --- |
 | `synthesize_dataset.py` | `I = clip(Is + Id - 255, 0, 255)`（线性加深） | 黑字与印章混合后仍为 0，**不被印章覆盖** |
 | `synthesize_dataset_v1.py` | `I = (1-α)·Id + α·Is`（百分比 / Alpha 融合） | α 越高文字越被印泥盖住，**模拟真实盖印** |
+| `synthesize_dataset_v2.py` | `I = (1-a)·Id + a·Ic`（颜色/墨量解耦） | 默认同上；`multiply` / `darken` 模式可保留黑字 |
 
-两种版本都只在印章掩膜内生效，输出结构相同：
+输出结构（v1/v2 相同；v2 额外支持可选 bbox 与元信息）：
 
 ```
 dataset/
 ├── images/000000.png   # 合成后的带章文档
 ├── masks/000000.png    # GT 印章掩膜（0/255）
-└── clean/000000.png    # 融合前的干净文档裁剪块
+├── clean/000000.png    # 融合前的干净文档裁剪块
+├── boxes/000000.txt    # v2 可选：YOLO bbox（class cx cy w h）
+└── meta.json           # v2：生成配置与统计
 ```
 
 #### 3.1 线性加深版
@@ -154,6 +159,8 @@ python synthesize_dataset_v1.py docs seals -o dataset --repeat 10 --seed 0 -j 0 
 | `opacity_range` | `(0.7, 1.0)` | 仅 v1：印章全局不透明度采样区间，越小文字透出越多 |
 | `workers` | `None` | 进程数，`None` 自动（最多 8），1 为单进程 |
 
+> v1 的 CLI 默认值与函数默认值不同：CLI 为 `flip_p=0`、`opacity=(0.5, 1.0)`，而 `build_dataset` 为 `flip_p=0.2`、`opacity=(0.7, 1.0)`。v2 已把两者统一为 `flip_p=0`、`opacity=(0.5, 1.0)`。
+
 合成流程：
 
 1. **印章增强**：旋转（±180°，扩展画布）→ 平移（±8%）→ 翻转 → 尺度（0.5~1.4，自适应不超过文档尺寸）→ 颜色变换 → 颜色渐变。
@@ -166,6 +173,57 @@ python synthesize_dataset_v1.py docs seals -o dataset --repeat 10 --seed 0 -j 0 
 - 彩色标签（RGB / RGBA）：**各通道同时为 255 的像素才是背景**，其余像素（含淡粉色印泥、半透明与抗锯齿边缘）都算印章区域；
 - 若印章区域颜色近乎纯白（标签只提供形状），自动随机着色为红/朱红/暗红印泥并叠加渐变；
 - 单通道标签：按 `>127` 二值化后随机着色。
+
+#### 3.3 颜色/墨量解耦版（推荐）
+
+v2 的核心变化是把印章拆成 `color`（纯印泥色）与 `alpha`（覆盖度/墨量），避免 v1 中“渐变既压暗颜色、又降低 alpha”的双重衰减：
+
+- 白底扫描印章：`alpha = (255 - min(B,G,R)) / 255`，颜色用 un-premultiply 还原为纯印泥色；
+- 纯形状标签：`color = 随机印泥色`，`alpha = 形状掩膜 × 渐变`，不再从颜色反推 alpha；
+- RGBA 印章：只用 RGB 判背景，A 通道单独作覆盖度；真正透明像素占比不足 0.5% 时按不透明白底图处理；
+- 输出尺寸：先增强印章，再按增强后的印章尺寸随机裁剪文档并直接融合，不做缩放；`images` / `masks` / `clean` 三者一致；
+- 融合：`I = Id·(1-a) + Ic·a`，淡处是“少量饱和红”，不会出现“暗红不透明块”。
+
+```python
+from synthesize_dataset_v2 import build_dataset
+
+summary = build_dataset(
+    "docs", "seals", "dataset",
+    repeat=10, seed=0, workers=8,
+    max_angle=20.0,                # 小角度旋转，避免倒立文字
+    blend_mode="alpha",            # alpha / multiply / darken
+    doc_aug=True,                  # 文档端亮度/噪声/JPEG 增强
+    save_boxes=False,              # 需要检测标签时开启
+)
+```
+
+```bash
+python synthesize_dataset_v2.py docs seals -o dataset --repeat 10 --seed 0 -j 8 \
+    --max-angle 20 --blend alpha --doc-max-side 2048
+```
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `flip_p` | `0.0` | 翻转概率，默认关闭（文字印章翻转不真实） |
+| `opacity_range` | `(0.5, 1.0)` | 印章全局不透明度采样区间 |
+| `max_angle` | `20.0` | 最大旋转角度（度） |
+| `blend_mode` | `"alpha"` | `alpha` / `multiply` / `darken` |
+| `gt_threshold` | `0.25` | 生成 GT 掩膜的有效覆盖度阈值 |
+| `doc_aug` | `True` | 文档端亮度/光照/噪声/JPEG 增强 |
+| `save_boxes` | `False` | 额外输出 `boxes/{stem}.txt` |
+| `cache_size` | `8` | 每进程 LRU 缓存的文档数 |
+| `doc_max_side` | `0` | 文档长边上限，0 表示不降采样 |
+
+输出尺寸 = 增强后印章尺寸 = 文档裁剪尺寸，融合过程不做缩放。文档小于印章时用纸面色补齐，保证仍能裁出同尺寸区域；`images` / `masks` / `clean` 三者尺寸一致。
+
+合成流程：
+
+1. **印章加载**：拆成 `(color, alpha)`；透明 PNG 用 A 作覆盖度，白底扫描用墨量估计；
+2. **印章增强**：小角度旋转 → 平移 → 尺度 → 颜色抖动 → 晕染 / 重影 / 缺墨 / alpha 噪声；
+3. **文档裁剪**：按增强后印章的高宽随机裁剪文档区域（不缩放），再做亮度 / 光照 / 噪声 / JPEG 增强；文档更小时用纸面色补齐；
+4. **融合与标签**：按 `blend_mode` 融合，以有效覆盖度生成 GT，可选 YOLO bbox。
+
+注意：v2 的 `load_seal` 返回 `SealAsset(color, alpha, colorize)`，`alpha` 为 0~1 浮点覆盖度，与 v1 的 0/255 掩膜接口不兼容；`augment_seal` / `synthesize_sample` 也改为接收 `SealAsset`。
 
 ### 4. 数据集划分
 
@@ -185,13 +243,13 @@ summary["splits"]   # {'train': 4667, 'val': 666, 'test': 1335}
 python split_dataset.py dataset -o dataset_split --mode hardlink --seed 0
 ```
 
-输出结构与输入一致：
+输出结构与输入一致（`boxes/` 仅在输入存在时创建）：
 
 ```
 dataset_split/
-├── train/{images,masks,clean}
-├── val/{images,masks,clean}
-└── test/{images,masks,clean}
+├── train/{images,masks,clean[,boxes]}
+├── val/{images,masks,clean[,boxes]}
+└── test/{images,masks,clean[,boxes]}
 ```
 
 | 参数 | 默认值 | 说明 |
@@ -202,7 +260,7 @@ dataset_split/
 | `mode` | `copy` | `hardlink` 不占额外空间（失败自动退回复制）；`symlink` 在 Windows 需权限 |
 | `overwrite` | `False` | 输出目录非空时需显式开启，只会清理其中的 train/val/test |
 
-划分以同名三件套为一个样本；缺少 `masks` 或 `clean` 的样本会被跳过并记录在 `summary["skipped"]`。
+划分以同名三件套为一个样本；缺少 `masks` 或 `clean` 的样本会被跳过并记录在 `summary["skipped"]`。`boxes/` 是可选子目录：存在时按同名 stem 一起迁移，某个样本缺少 bbox 时只跳过该 bbox（记录在 `summary["optional_missing"]`），不影响样本划分。
 
 ## 注意事项
 
@@ -211,4 +269,4 @@ dataset_split/
 - **合成样本为单枚印章**：一个标签文件对应一张样本；需要论文中的多章叠加时，可在同一裁剪窗口内对多枚印章依次调用融合函数并对掩膜取并集。
 - **无损输出**：合成数据一律保存为 PNG，避免 JPEG 压缩在印章边缘产生伪影、影响像素级训练与评测。
 - **性能**：单样本计算量小且受磁盘写入限制，进程数超过 8 通常不再加速；同一 `seed` 下不同 `workers` 生成的样本逐字节一致。
-- **数据划分**：三种子目录（images/masks/clean）始终一起迁移，不会出现样本残缺；源数据集只读，划分不修改原文件。
+- **数据划分**：images/masks/clean 始终一起迁移，不会出现样本残缺；v2 的 `boxes/` 作为可选子目录按同名样本迁移。源数据集只读，划分不修改原文件。
