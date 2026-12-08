@@ -22,11 +22,12 @@
    白底扫描印章一律除以 255，保留真实墨量（最深只有 0.8 就保持 0.8）；
    只有形状标签才把 alpha 归一化到 1，并用 99 分位而不是 max，抗噪点。
 
-4. **输出尺寸与增强后的印章一致**
-   先对印章做增强，再按增强后印章的高宽随机裁剪一块同尺寸文档区域，二者
-   直接融合，全程不做缩放；image / mask / clean 三者尺寸与增强后的印章一致。
-   文档小于印章时用纸面色补齐（仍不缩放）。增强后的印章尺寸会随旋转、尺度
-   增强变化；如需固定尺寸，可把 ``max_angle`` 设为 0 并调整尺度增强范围。
+4. **输出尺寸与输入印章图像一致**
+   画布固定为输入印章图像的原始尺寸；先在该尺寸内做印章增强，再从文档
+   随机裁剪一块同尺寸区域直接融合，全程不缩放、不补边。image / mask / clean
+   三者尺寸都等于输入印章图像尺寸。文档必须不小于该尺寸，否则该样本会报错
+   并记录在 failed 中。GT 掩膜直接取印章的非全 255 区域，不按 alpha 密度
+   阈值裁剪，淡印泥和浅色边缘也会进入掩膜。
 
 5. **几何增强更贴近真实盖章**
    旋转限制在 ±20°（可配），默认不翻转；新增边缘晕染、重影/双印、局部缺墨、
@@ -91,20 +92,17 @@ IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp")
 # 默认参数：build_dataset 与 CLI 共用，避免两处默认值不一致
 # ------------------------------------------------------------------
 DEFAULT_FLIP_P = 0.0
-DEFAULT_OPACITY_RANGE = (0.5, 1.0)
+DEFAULT_OPACITY_RANGE = (0.3, 0.9)
 DEFAULT_MAX_ANGLE = 20.0
 DEFAULT_BLEND_MODE = "alpha"
-DEFAULT_GT_THRESHOLD = 0.25
 DEFAULT_CACHE_SIZE = 8
 DEFAULT_SEAL_CACHE_SIZE = 64
 DEFAULT_DOC_MAX_SIDE = 0
-DEFAULT_MIN_GT_AREA = 16
 
 BG_THRESHOLD = 248.0   # 背景判定阈值（RGB 三通道都 >= 该值才视为纸面）
 
 DEFAULT_AUG: Dict[str, object] = {
-    # 几何
-    "scale_range": (0.5, 1.4),
+    # 几何（不改变印章图像尺寸）
     "translate": 0.08,
     # colorize 标签的 alpha 渐变
     "gradient_low": (0.60, 0.90),
@@ -140,15 +138,18 @@ DEFAULT_AUG: Dict[str, object] = {
 
 
 class SealAsset(NamedTuple):
-    """一个印章资产：纯印泥色图 + 逐像素覆盖度（墨量）。
+    """一个印章资产：纯印泥色图 + 逐像素覆盖度（墨量）+ 印章形状掩膜。
 
     ``color`` 为 None 表示“形状标签”，需在增强时随机生成印泥色；
-    ``alpha`` 为 float32，范围 0~1，表示印泥覆盖度，而不是颜色深浅。
+    ``alpha`` 为 float32，范围 0~1，表示印泥覆盖度，而不是颜色深浅；
+    ``mask`` 为 uint8 0/255，表示印章区域：只有 RGB 全为 255（或透明底 A=0）
+    才是非印章，其余像素都算印章。该掩膜用于 GT，不受 alpha 密度影响。
     """
 
     color: Optional[np.ndarray]
     alpha: np.ndarray
     colorize: bool
+    mask: np.ndarray
 
 
 # ------------------------------------------------------------------
@@ -261,7 +262,8 @@ def _opaque_ink(bgr: np.ndarray, region: np.ndarray) -> Tuple[np.ndarray, np.nda
 
 
 def _asset_from_alpha(bgr: np.ndarray, a_ch: np.ndarray) -> SealAsset:
-    """处理带真实 alpha 通道的 PNG：A 通道即覆盖度。"""
+    """处理带真实 alpha 通道的 PNG：A 通道即覆盖度，A>0 即印章区域。"""
+    mask = np.where(a_ch > 0.0, 255, 0).astype(np.uint8)
     transp = a_ch < 0.05
     premultiplied = bool(transp.any() and bgr[transp].mean() < 20.0)
     if premultiplied:
@@ -278,26 +280,30 @@ def _asset_from_alpha(bgr: np.ndarray, a_ch: np.ndarray) -> SealAsset:
         mean = float(med.mean())
         # 透明底 + 纯白/纯黑形状：这是标签，需要随机印泥色
         if float(med.min()) > 240.0 or (sat < 20.0 and mean < 100.0):
-            return SealAsset(None, _normalize_alpha(a_ch), True)
+            return SealAsset(None, _normalize_alpha(a_ch), True, mask)
 
     alpha = np.clip(a_ch, 0.0, 1.0).astype(np.float32)
-    return SealAsset(color.astype(np.uint8), alpha, False)
+    return SealAsset(color.astype(np.uint8), alpha, False, mask)
 
 
 def load_seal(path: str, bg_threshold: float = BG_THRESHOLD) -> SealAsset:
-    """加载印章，返回 ``SealAsset(color, alpha, colorize)``。
+    """加载印章，返回 ``SealAsset(color, alpha, colorize, mask)``。
 
     - 单通道：视为二值标签，alpha = (img > 127)，随机印泥色；
-    - 四通道：若存在真正的透明区域，A 通道作为覆盖度；否则按白底图处理；
+    - 四通道：若存在真正的透明区域，A 通道作为覆盖度、A>0 作为印章区域；
+      否则按白底图处理；
     - 三通道：白底彩色印章按墨量估计覆盖度并 un-premultiply；纯白/纯黑
-      形状标签则改用随机印泥色。
+      形状标签则改用随机印泥色；
+    - 所有情况下，mask 只把“RGB 三通道全为 255”判为非印章，其余像素均为
+      印章区域，供 GT 使用。
     """
     img = _imread(path, cv2.IMREAD_UNCHANGED)
     if img.ndim == 3 and img.shape[2] == 1:
         img = img[:, :, 0]
     if img.ndim == 2:
-        alpha = np.where(img > 127, 1.0, 0.0).astype(np.float32)
-        return SealAsset(None, alpha, True)
+        mask = np.where(img > 127, 255, 0).astype(np.uint8)
+        alpha = (mask > 0).astype(np.float32)
+        return SealAsset(None, alpha, True, mask)
 
     if img.ndim == 3 and img.shape[2] == 2:  # 灰度 + alpha
         gray = img[:, :, 0]
@@ -306,6 +312,8 @@ def load_seal(path: str, bg_threshold: float = BG_THRESHOLD) -> SealAsset:
         img = img[:, :, :4]
 
     bgr = img[:, :, :3].astype(np.float32)
+    # GT 掩膜：只有 RGB 三通道全为 255 才是背景，其余都算印章
+    mask_rgb = np.where(np.all(img[:, :, :3] == 255, axis=2), 0, 255).astype(np.uint8)
     bg = _robust_background(bgr, bg_threshold)
     region = ~bg
     h, w = bg.shape
@@ -319,7 +327,8 @@ def load_seal(path: str, bg_threshold: float = BG_THRESHOLD) -> SealAsset:
             return _asset_from_alpha(bgr, a_ch)
 
     if not region.any():
-        return SealAsset(None, np.zeros((h, w), np.float32), True)
+        return SealAsset(None, np.zeros((h, w), np.float32), True,
+                         np.zeros((h, w), np.uint8))
 
     med = np.median(bgr[region], axis=0)
     sat = float(med.max() - med.min())
@@ -327,17 +336,17 @@ def load_seal(path: str, bg_threshold: float = BG_THRESHOLD) -> SealAsset:
 
     # 纯白形状标签：只有形状，没有颜色
     if float(med.min()) > 240.0:
-        return SealAsset(None, region.astype(np.float32), True)
+        return SealAsset(None, region.astype(np.float32), True, mask_rgb)
 
     # 黑/灰形状标签：用灰度做覆盖度，颜色随机
     if sat < 20.0 and mean < 100.0:
         gray = cv2.cvtColor(bgr.astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
         alpha = np.clip((255.0 - gray) / 255.0, 0.0, 1.0)
         alpha[~region] = 0.0
-        return SealAsset(None, _normalize_alpha(alpha), True)
+        return SealAsset(None, _normalize_alpha(alpha), True, mask_rgb)
 
     color, alpha = _opaque_ink(bgr, region)
-    return SealAsset(color, alpha, False)
+    return SealAsset(color, alpha, False, mask_rgb)
 
 
 # ------------------------------------------------------------------
@@ -378,49 +387,38 @@ def jitter_color(color: np.ndarray, rng: np.random.Generator,
     return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
 
 
-def _scale_pair(color: Optional[np.ndarray], alpha: np.ndarray,
-                scale: float) -> Tuple[Optional[np.ndarray], np.ndarray]:
-    if abs(scale - 1.0) < 1e-3:
-        return color, alpha
-    h, w = alpha.shape
-    size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
-    if color is not None:
-        color = cv2.resize(color, size, interpolation=cv2.INTER_LINEAR)
-    alpha = cv2.resize(alpha, size, interpolation=cv2.INTER_LINEAR)
-    return color, alpha.astype(np.float32)
-
-
 def _rotate_pair(color: Optional[np.ndarray], alpha: np.ndarray,
-                 angle: float) -> Tuple[Optional[np.ndarray], np.ndarray]:
+                 mask: np.ndarray, angle: float
+                 ) -> Tuple[Optional[np.ndarray], np.ndarray, np.ndarray]:
+    """绕中心旋转，输出尺寸保持不变；画布外部分用白色/0 填充。"""
     if abs(angle) < 1e-3:
-        return color, alpha
+        return color, alpha, mask
     h, w = alpha.shape
     center = (w / 2.0 - 0.5, h / 2.0 - 0.5)
     mat = cv2.getRotationMatrix2D(center, angle, 1.0)
-    cos, sin = abs(mat[0, 0]), abs(mat[0, 1])
-    new_w = int(np.ceil(h * sin + w * cos))
-    new_h = int(np.ceil(h * cos + w * sin))
-    mat[0, 2] += new_w / 2.0 - center[0]
-    mat[1, 2] += new_h / 2.0 - center[1]
     if color is not None:
-        color = cv2.warpAffine(color, mat, (new_w, new_h), flags=cv2.INTER_LINEAR,
+        color = cv2.warpAffine(color, mat, (w, h), flags=cv2.INTER_LINEAR,
                                borderValue=(255, 255, 255))
-    alpha = cv2.warpAffine(alpha, mat, (new_w, new_h), flags=cv2.INTER_LINEAR,
+    alpha = cv2.warpAffine(alpha, mat, (w, h), flags=cv2.INTER_LINEAR,
                            borderValue=0.0)
-    return color, alpha.astype(np.float32)
+    mask = cv2.warpAffine(mask, mat, (w, h), flags=cv2.INTER_NEAREST,
+                          borderValue=0)
+    return color, alpha.astype(np.float32), mask
 
 
 def _translate_pair(color: Optional[np.ndarray], alpha: np.ndarray,
-                    tx: int, ty: int) -> Tuple[Optional[np.ndarray], np.ndarray]:
+                    mask: np.ndarray, tx: int, ty: int
+                    ) -> Tuple[Optional[np.ndarray], np.ndarray, np.ndarray]:
     if tx == 0 and ty == 0:
-        return color, alpha
+        return color, alpha, mask
     mat = np.float32([[1, 0, tx], [0, 1, ty]])
     size = (alpha.shape[1], alpha.shape[0])
     if color is not None:
         color = cv2.warpAffine(color, mat, size, flags=cv2.INTER_LINEAR,
                                borderValue=(255, 255, 255))
     alpha = cv2.warpAffine(alpha, mat, size, flags=cv2.INTER_LINEAR, borderValue=0.0)
-    return color, alpha.astype(np.float32)
+    mask = cv2.warpAffine(mask, mat, size, flags=cv2.INTER_NEAREST, borderValue=0)
+    return color, alpha.astype(np.float32), mask
 
 
 def _augment_alpha(alpha: np.ndarray, rng: np.random.Generator,
@@ -480,27 +478,30 @@ def augment_seal(asset: SealAsset, rng: np.random.Generator,
                  flip_p: float = DEFAULT_FLIP_P,
                  max_angle: float = DEFAULT_MAX_ANGLE,
                  aug: Optional[Dict[str, object]] = None
-                 ) -> Tuple[np.ndarray, np.ndarray]:
-    """印章端增强，返回 (纯印泥色图, 墨量图)。
+                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """印章端增强，返回 (纯印泥色图, 墨量图, 印章二值掩膜)。
 
-    几何变换只作用于 alpha（colorize 的形状标签在最后生成常量颜色）；
-    扫描印章的 color 与 alpha 一起变换。颜色和墨量始终分开处理。
-    增强后的尺寸就是后续文档裁剪与融合的尺寸，不再额外缩放。
+    几何变换同时作用于 alpha 和 mask（colorize 的形状标签在最后生成常量
+    颜色）；扫描印章的 color 与 alpha 一起变换。颜色和墨量始终分开处理。
+    增强过程不改变图像尺寸，返回值的高宽始终等于输入印章图像的高宽。
     """
     cfg = DEFAULT_AUG if aug is None else aug
     color = None if asset.color is None else asset.color.copy()
     alpha = np.clip(asset.alpha.astype(np.float32), 0.0, 1.0)
+    mask = asset.mask.copy()
 
     # 1) 小角度旋转（真实盖章几乎不会倒置）
     angle = float(rng.uniform(-max_angle, max_angle))
-    color, alpha = _rotate_pair(color, alpha, angle)
+    color, alpha, mask = _rotate_pair(color, alpha, mask, angle)
 
     # 2) 平移（±8% 尺寸），移出画布的部分视为盖印残缺
     h, w = alpha.shape
     tr = float(cfg["translate"])
-    tx = int(rng.integers(-max(1, int(w * tr)), max(1, int(w * tr)) + 1))
-    ty = int(rng.integers(-max(1, int(h * tr)), max(1, int(h * tr)) + 1))
-    color, alpha = _translate_pair(color, alpha, tx, ty)
+    max_tx = int(w * tr)
+    max_ty = int(h * tr)
+    tx = int(rng.integers(-max_tx, max_tx + 1)) if max_tx > 0 else 0
+    ty = int(rng.integers(-max_ty, max_ty + 1)) if max_ty > 0 else 0
+    color, alpha, mask = _translate_pair(color, alpha, mask, tx, ty)
 
     # 3) 翻转（默认关闭；文字印章翻转会造成明显分布偏差）
     if rng.random() < flip_p:
@@ -508,9 +509,9 @@ def augment_seal(asset: SealAsset, rng: np.random.Generator,
         if color is not None:
             color = cv2.flip(color, axis)
         alpha = cv2.flip(alpha, axis)
+        mask = cv2.flip(mask, axis)
 
-    # 4) 尺度（0.5~1.4 倍），增强后的尺寸即最终合成尺寸
-    color, alpha = _scale_pair(color, alpha, float(rng.uniform(*cfg["scale_range"])))
+    # 4) 尺寸保持不变：旋转/平移都不扩展画布
     h, w = alpha.shape
 
     # 5) 颜色：形状标签生成随机印泥色，扫描印章做颜色抖动
@@ -528,7 +529,7 @@ def augment_seal(asset: SealAsset, rng: np.random.Generator,
     # 7) 真实盖章退化
     alpha = _augment_alpha(alpha, rng, cfg)
     alpha[alpha < 0.02] = 0.0
-    return color, alpha.astype(np.float32)
+    return color, alpha.astype(np.float32), mask
 
 
 # ------------------------------------------------------------------
@@ -620,18 +621,6 @@ def alpha_blend(doc: np.ndarray, color: np.ndarray, alpha: np.ndarray,
     return np.clip(out, 0.0, 255.0).astype(np.uint8)
 
 
-def _alpha_to_mask(effective_alpha: np.ndarray, threshold: float,
-                   min_area: int = DEFAULT_MIN_GT_AREA) -> np.ndarray:
-    """按有效覆盖度生成 GT 掩膜，并去掉小噪点。"""
-    mask = np.where(effective_alpha >= threshold, 255, 0).astype(np.uint8)
-    if mask.any() and min_area > 0:
-        n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-        for i in range(1, n):
-            if int(stats[i, cv2.CC_STAT_AREA]) < min_area:
-                mask[labels == i] = 0
-    return mask
-
-
 def _bbox_from_mask(mask: np.ndarray) -> Optional[Tuple[float, float, float, float]]:
     """YOLO 格式 bbox：(cx, cy, w, h)，均按图像宽高归一化。"""
     ys, xs = np.nonzero(mask)
@@ -647,25 +636,6 @@ def _bbox_from_mask(mask: np.ndarray) -> Optional[Tuple[float, float, float, flo
     return cx, cy, bw, bh
 
 
-def _pad_document(doc: np.ndarray, min_h: int, min_w: int,
-                  rng: np.random.Generator) -> np.ndarray:
-    """文档小于印章时用纸面色补齐，保持原分辨率、不做缩放。"""
-    h, w = doc.shape[:2]
-    if h >= min_h and w >= min_w:
-        return doc
-
-    pad_h = max(0, min_h - h)
-    pad_w = max(0, min_w - w)
-    border = np.concatenate([doc[0, :, :], doc[-1, :, :],
-                             doc[:, 0, :], doc[:, -1, :]], axis=0)
-    paper = tuple(int(v) for v in np.median(border, axis=0))
-
-    top = int(rng.integers(0, pad_h + 1))
-    left = int(rng.integers(0, pad_w + 1))
-    return cv2.copyMakeBorder(doc, top, pad_h - top, left, pad_w - left,
-                              cv2.BORDER_CONSTANT, value=paper)
-
-
 def synthesize_sample(
     doc: np.ndarray,
     asset: SealAsset,
@@ -674,30 +644,41 @@ def synthesize_sample(
     max_angle: float = DEFAULT_MAX_ANGLE,
     opacity_range: Tuple[float, float] = DEFAULT_OPACITY_RANGE,
     blend_mode: str = DEFAULT_BLEND_MODE,
-    gt_threshold: float = DEFAULT_GT_THRESHOLD,
     aug: Optional[Dict[str, object]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Optional[Tuple[float, float, float, float]]]:
-    """合成单张样本：增强印章 -> 随机裁剪同尺寸文档 -> 文档增强 -> 直接融合。
+    """合成单张样本：在印章原始尺寸内增强 -> 随机裁剪同尺寸文档 -> 直接融合。
 
-    文档裁剪块与增强后的印章尺寸完全一致，融合过程不做任何缩放；
-    image / mask / clean 三者尺寸相同，且等于增强后的印章尺寸。
+    画布尺寸固定为输入印章图像的原始尺寸，增强过程不改变该尺寸；
+    融合过程不做任何缩放、不补边，image / mask / clean 三者尺寸一致。
+    GT 掩膜直接使用印章形状掩膜（非全 255 区域），不再按 alpha 密度阈值裁剪。
+    若文档小于画布，会抛出 ValueError。
 
     Returns:
         (合成图, GT掩膜, 干净文档裁剪块, YOLO bbox 或 None)
     """
     cfg = DEFAULT_AUG if aug is None else aug
 
-    # 先增强印章，增强后的高宽就是文档裁剪与融合的尺寸
-    color, alpha = augment_seal(asset, rng,
-                                flip_p=flip_p, max_angle=max_angle, aug=cfg)
-    h, w = alpha.shape
+    # 画布尺寸 = 输入印章图像的原始尺寸
+    canvas_h, canvas_w = asset.mask.shape
+    color, alpha, seal_mask = augment_seal(asset, rng,
+                                           flip_p=flip_p, max_angle=max_angle, aug=cfg)
+    h, w = seal_mask.shape
+    if (h, w) != (canvas_h, canvas_w):
+        raise RuntimeError("印章增强改变了尺寸: {}x{} -> {}x{}".format(
+            canvas_w, canvas_h, w, h))
+    if not np.any(seal_mask):
+        raise ValueError("增强后印章掩膜为空")
 
-    # 文档小于印章时用纸面色补齐（不缩放）
-    doc = _pad_document(doc, h, w, rng)
+    # 不补边、不缩放：文档必须至少和画布一样大
     doc_h, doc_w = doc.shape[:2]
-    y1 = int(rng.integers(0, doc_h - h + 1))
-    x1 = int(rng.integers(0, doc_w - w + 1))
-    crop = doc[y1:y1 + h, x1:x1 + w].copy()
+    if canvas_h > doc_h or canvas_w > doc_w:
+        raise ValueError(
+            "印章尺寸 {}x{} 大于文档尺寸 {}x{}，无法在不补边/不缩放的情况下裁剪".format(
+                canvas_w, canvas_h, doc_w, doc_h))
+
+    y1 = int(rng.integers(0, doc_h - canvas_h + 1))
+    x1 = int(rng.integers(0, doc_w - canvas_w + 1))
+    crop = doc[y1:y1 + canvas_h, x1:x1 + canvas_w].copy()
 
     # 文档端增强（clean 保存增强后的背景，保证与带章图同域）
     clean = augment_document(crop, rng, cfg)
@@ -706,10 +687,8 @@ def synthesize_sample(
     opacity = float(rng.uniform(opacity_range[0], opacity_range[1]))
     image = alpha_blend(clean, color, alpha, opacity, blend_mode)
 
-    effective = alpha * opacity
-    gt = _alpha_to_mask(effective, gt_threshold)
-    if not gt.any():  # 极淡样本兜底：按原始覆盖度取核心区域
-        gt = _alpha_to_mask(alpha, max(0.05, gt_threshold * 0.5))
+    # GT 直接取印章形状掩膜，保证和印章区域一致
+    gt = seal_mask
     bbox = _bbox_from_mask(gt)
 
     return image, gt, clean, bbox
@@ -788,7 +767,6 @@ def _process_sample(task: Tuple[str, str, str, int]) -> Tuple[str, str, str, Opt
             max_angle=float(_CONFIG["max_angle"]),
             opacity_range=tuple(_CONFIG["opacity_range"]),      # type: ignore[arg-type]
             blend_mode=str(_CONFIG["blend_mode"]),
-            gt_threshold=float(_CONFIG["gt_threshold"]),
             aug=_CONFIG["aug"],                                  # type: ignore[arg-type]
         )
 
@@ -828,7 +806,6 @@ def build_dataset(
     opacity_range: Tuple[float, float] = DEFAULT_OPACITY_RANGE,
     max_angle: float = DEFAULT_MAX_ANGLE,
     blend_mode: str = DEFAULT_BLEND_MODE,
-    gt_threshold: float = DEFAULT_GT_THRESHOLD,
     doc_aug: bool = True,
     save_boxes: bool = False,
     cache_size: int = DEFAULT_CACHE_SIZE,
@@ -837,8 +814,9 @@ def build_dataset(
 ) -> Dict[str, object]:
     """批量生成印章合成数据集（多进程并行，颜色 / 墨量解耦融合）。
 
-    先增强印章，再随机裁剪同尺寸文档区域并直接融合，不做缩放；
-    image / mask / clean 三者尺寸相同，且等于增强后的印章尺寸。
+    画布尺寸固定为输入印章图像的原始尺寸；从文档随机裁剪同尺寸区域直接融合，
+    不做缩放、不补边。image / mask / clean 三者尺寸相同，且等于输入印章图像
+    尺寸。文档小于画布的样本会失败并记录在 failed 中。
 
     Args:
         docs_dir: 无印章文档图像文件夹（递归读取）。
@@ -851,7 +829,6 @@ def build_dataset(
         opacity_range: 印章全局不透明度采样区间，默认 (0.5, 1.0)。
         max_angle: 最大旋转角度（度），默认 ±20°。
         blend_mode: ``alpha`` / ``multiply`` / ``darken``。
-        gt_threshold: 生成 GT 掩膜的有效覆盖度阈值。
         doc_aug: 是否对文档端做亮度/噪声/JPEG 等域增强。
         save_boxes: 是否额外输出 YOLO bbox 标签。
         cache_size: 每个进程缓存的文档数（LRU）。
@@ -884,8 +861,6 @@ def build_dataset(
         raise ValueError("opacity_range 需满足 0 <= min <= max <= 1，当前为 {}".format(opacity_range))
     if not 0.0 <= max_angle <= 180.0:
         raise ValueError("max_angle 需在 [0, 180] 内")
-    if not 0.0 < gt_threshold <= 1.0:
-        raise ValueError("gt_threshold 需在 (0, 1] 内")
     if int(cache_size) < 1:
         raise ValueError("cache_size 至少为 1")
     if int(doc_max_side) < 0:
@@ -910,8 +885,8 @@ def build_dataset(
     for seal_path in seals:
         try:
             asset = load_seal(seal_path)
-            if float(asset.alpha.max()) < 0.05 or int(np.count_nonzero(asset.alpha > 0.05)) < 8:
-                failed.append({"file": seal_path, "error": "印章覆盖度为空或过小"})
+            if int(np.count_nonzero(asset.mask)) < 8 or float(asset.alpha.max()) < 0.02:
+                failed.append({"file": seal_path, "error": "印章掩膜为空或覆盖度过小"})
             else:
                 valid_seals.append(seal_path)
         except Exception as err:
@@ -939,7 +914,6 @@ def build_dataset(
         "opacity_range": (low, high),
         "max_angle": float(max_angle),
         "blend_mode": blend_mode,
-        "gt_threshold": float(gt_threshold),
         "cache_size": int(cache_size),
         "seal_cache_size": DEFAULT_SEAL_CACHE_SIZE,
         "doc_max_side": int(doc_max_side),
@@ -1019,8 +993,6 @@ def main() -> None:
                         help="最大旋转角度（度），默认 20")
     parser.add_argument("--blend", choices=["alpha", "multiply", "darken"],
                         default=DEFAULT_BLEND_MODE, help="融合模式，默认 alpha")
-    parser.add_argument("--gt-threshold", type=float, default=DEFAULT_GT_THRESHOLD,
-                        help="GT 掩膜的有效覆盖度阈值")
     parser.add_argument("--no-doc-aug", action="store_true", help="关闭文档端域增强")
     parser.add_argument("--save-boxes", action="store_true", help="额外输出 YOLO bbox 标签")
     parser.add_argument("--cache-size", type=int, default=DEFAULT_CACHE_SIZE,
@@ -1043,7 +1015,6 @@ def main() -> None:
         opacity_range=(args.opacity_min, args.opacity_max),
         max_angle=args.max_angle,
         blend_mode=args.blend,
-        gt_threshold=args.gt_threshold,
         doc_aug=not args.no_doc_aug,
         save_boxes=args.save_boxes,
         cache_size=args.cache_size,

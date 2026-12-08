@@ -181,7 +181,8 @@ v2 的核心变化是把印章拆成 `color`（纯印泥色）与 `alpha`（覆�
 - 白底扫描印章：`alpha = (255 - min(B,G,R)) / 255`，颜色用 un-premultiply 还原为纯印泥色；
 - 纯形状标签：`color = 随机印泥色`，`alpha = 形状掩膜 × 渐变`，不再从颜色反推 alpha；
 - RGBA 印章：只用 RGB 判背景，A 通道单独作覆盖度；真正透明像素占比不足 0.5% 时按不透明白底图处理；
-- 输出尺寸：先增强印章，再按增强后的印章尺寸随机裁剪文档并直接融合，不做缩放；`images` / `masks` / `clean` 三者一致；
+- GT 掩膜：直接取印章的非全 255 区域（透明底取 A>0），不按 alpha 密度阈值裁剪，保证与印章形状严格一致；
+- 输出尺寸 = 输入印章图像尺寸：在印章尺寸内增强后，从文档随机裁剪同尺寸区域直接融合，不缩放、不补边；`images` / `masks` / `clean` 三者一致；
 - 融合：`I = Id·(1-a) + Ic·a`，淡处是“少量饱和红”，不会出现“暗红不透明块”。
 
 ```python
@@ -208,22 +209,21 @@ python synthesize_dataset_v2.py docs seals -o dataset --repeat 10 --seed 0 -j 8 
 | `opacity_range` | `(0.5, 1.0)` | 印章全局不透明度采样区间 |
 | `max_angle` | `20.0` | 最大旋转角度（度） |
 | `blend_mode` | `"alpha"` | `alpha` / `multiply` / `darken` |
-| `gt_threshold` | `0.25` | 生成 GT 掩膜的有效覆盖度阈值 |
 | `doc_aug` | `True` | 文档端亮度/光照/噪声/JPEG 增强 |
 | `save_boxes` | `False` | 额外输出 `boxes/{stem}.txt` |
 | `cache_size` | `8` | 每进程 LRU 缓存的文档数 |
 | `doc_max_side` | `0` | 文档长边上限，0 表示不降采样 |
 
-输出尺寸 = 增强后印章尺寸 = 文档裁剪尺寸，融合过程不做缩放。文档小于印章时用纸面色补齐，保证仍能裁出同尺寸区域；`images` / `masks` / `clean` 三者尺寸一致。
+输出尺寸 = 输入印章图像尺寸 = 文档裁剪尺寸，融合过程不做缩放、不补边。文档必须不小于印章尺寸，否则该样本会失败并记录在 `failed` 中；`images` / `masks` / `clean` 三者尺寸一致。
 
 合成流程：
 
 1. **印章加载**：拆成 `(color, alpha)`；透明 PNG 用 A 作覆盖度，白底扫描用墨量估计；
-2. **印章增强**：小角度旋转 → 平移 → 尺度 → 颜色抖动 → 晕染 / 重影 / 缺墨 / alpha 噪声；
-3. **文档裁剪**：按增强后印章的高宽随机裁剪文档区域（不缩放），再做亮度 / 光照 / 噪声 / JPEG 增强；文档更小时用纸面色补齐；
-4. **融合与标签**：按 `blend_mode` 融合，以有效覆盖度生成 GT，可选 YOLO bbox。
+2. **印章增强**：小角度旋转 → 平移 → 颜色抖动 → 晕染 / 重影 / 缺墨 / alpha 噪声；
+3. **文档裁剪**：按输入印章图像的高宽随机裁剪文档区域（不缩放、不补边），再做亮度 / 光照 / 噪声 / JPEG 增强；文档必须不小于印章尺寸；
+4. **融合与标签**：按 `blend_mode` 融合，直接使用印章形状掩膜作为 GT，可选 YOLO bbox。
 
-注意：v2 的 `load_seal` 返回 `SealAsset(color, alpha, colorize)`，`alpha` 为 0~1 浮点覆盖度，与 v1 的 0/255 掩膜接口不兼容；`augment_seal` / `synthesize_sample` 也改为接收 `SealAsset`。
+注意：v2 的 `load_seal` 返回 `SealAsset(color, alpha, colorize, mask)`，`alpha` 为 0~1 浮点覆盖度，`mask` 为 0/255 印章形状掩膜；与 v1 的接口不兼容。`augment_seal` / `synthesize_sample` 也改为接收 `SealAsset`，`augment_seal` 返回 `(color, alpha, mask)`。
 
 ### 4. 数据集划分
 
