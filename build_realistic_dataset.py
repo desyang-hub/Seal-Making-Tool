@@ -9,6 +9,9 @@
 2. ``batch_degenerate.run`` 把合成结果退化为
    ``<output>/{images,masks,labels}``。
 
+默认 ``labels`` 与 ``images`` 使用同一套退化参数和同一组随机场同步退化，
+两者差异只来自印章本身（``--label-mode sync``）。
+
 用法::
 
     # 默认按权重混合多种退化预设
@@ -62,8 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--preset-weights", default=None,
                         help="混合预设权重，如 mild:3,scan:4,photo:2,copy:1,aged:1；"
                              "未列出的预设权重为 0")
-    parser.add_argument("--label-mode", choices=["align", "degrade", "none"],
-                        default="align", help="labels 处理方式")
+    parser.add_argument("--label-mode",
+                        choices=["sync", "degrade", "align", "none"],
+                        default="sync",
+                        help="labels 处理方式：sync 与 image 同步退化（默认），"
+                             "align 只几何对齐，none 原样复制")
     parser.add_argument("--seal-mode", choices=["none", "align", "degrade"],
                         default="none", help="纯印章流处理方式（本脚本默认不输出）")
     parser.add_argument("-j", "--workers", type=int, default=0,

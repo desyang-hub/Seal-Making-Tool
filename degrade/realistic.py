@@ -8,6 +8,8 @@
 2. **可复现**：每条样本由独立随机种子驱动，同一 seed 结果一致。
 3. **多流一致**：image / label / mask / pure-seal 共享同一几何变换；
    mask 只用最近邻，绝不插值出非 0/255 值。
+   image 与 label 共用同一个 state 时，颗粒/高斯/信号相关/椒盐等随机场
+   已在 state 中预采样，可做到**同一套退化参数同步退化**。
 4. **不重绘印章**：印章只在原图上做墨量、缺墨、轻微晕染调制，
    不会按 mask 重新填成纯色块，因此不会丢失印章文字和边缘细节。
 
@@ -26,6 +28,8 @@
     deg = DocumentDegrader(preset("scan"), seed=0)
     state = deg.sample_state(h, w)
     image, mask, ops = deg.apply_image(image, state, mask)
+    # GT 与 image 用同一个 state 同步退化（只差印章本身）
+    label = deg.apply_label(label, state, "label_image")
 
     # 纯印章独立退化（可选）
     pure = deg.apply_seal_image(pure_seal, state)
@@ -402,6 +406,40 @@ class DocumentDegrader:
                                if _chance(self.rng, cfg.shot_p) else 0.0)
         st["sp_amount"] = (float(self.rng.uniform(*cfg.sp_amount))
                            if _chance(self.rng, cfg.sp_p) else 0.0)
+
+        # 预先采样所有随机噪声场：image 与 label 复用同一个 state，
+        # 因此颗粒、高斯噪声、信号相关噪声、椒盐噪声的随机场完全一致。
+        grain_sigma = float(st["grain_sigma"])
+        st["grain_field"] = None
+        if grain_sigma > 0.0:
+            coarse = self.rng.normal(0.0, grain_sigma, (h, w)).astype(np.float32)
+            coarse = cv2.GaussianBlur(coarse, (0, 0), float(st["grain_blur"]))
+            fine = self.rng.normal(0.0, grain_sigma * 0.5,
+                                   (h, w, 3)).astype(np.float32)
+            st["grain_field"] = (coarse[:, :, None] + fine).astype(np.float32)
+
+        noise_sigma = float(st["noise_sigma"])
+        st["noise_field"] = (
+            self.rng.normal(0.0, noise_sigma, (h, w, 3)).astype(np.float32)
+            if noise_sigma > 0.0 else None)
+
+        shot = float(st["shot_strength"])
+        st["shot_field"] = (
+            self.rng.normal(0.0, 1.0, (h, w, 3)).astype(np.float32)
+            if shot > 0.0 else None)
+
+        sp = float(st["sp_amount"])
+        st["sp_ys"] = None
+        st["sp_xs"] = None
+        st["sp_vals"] = None
+        if sp > 0.0:
+            n = int(sp * h * w)
+            if n > 0:
+                st["sp_ys"] = self.rng.integers(0, h, n)
+                st["sp_xs"] = self.rng.integers(0, w, n)
+                st["sp_vals"] = self.rng.choice(
+                    np.array([0.0, 255.0], np.float32), n)
+
         st["jpeg_quality"] = (int(self.rng.integers(cfg.jpeg_quality[0],
                                                     cfg.jpeg_quality[1] + 1))
                               if _chance(self.rng, cfg.jpeg_p) else 0)
@@ -640,31 +678,30 @@ class DocumentDegrader:
         if clahe_clip > 0.0:
             out = self._clahe(out, clahe_clip)
 
-        # 纸张颗粒：先加低频颗粒，再加细颗粒
-        grain = float(state.get("grain_sigma", 0.0) or 0.0)
-        if grain > 0.0:
-            coarse = self.rng.normal(0.0, grain, out.shape[:2]).astype(np.float32)
-            coarse = cv2.GaussianBlur(coarse, (0, 0), float(state.get("grain_blur", 1.0)))
-            out += coarse[:, :, None]
-            out += self.rng.normal(0.0, grain * 0.5, out.shape).astype(np.float32)
+        # 纸张颗粒：使用 state 中预采样的随机场，保证 image/label 一致
+        grain_field = state.get("grain_field")
+        if isinstance(grain_field, np.ndarray) and grain_field.shape[:2] == out.shape[:2]:
+            out += grain_field
 
-        # 传感器噪声：高斯 + 信号相关
-        noise_sigma = float(state.get("noise_sigma", 0.0) or 0.0)
-        if noise_sigma > 0.0:
-            out += self.rng.normal(0.0, noise_sigma, out.shape).astype(np.float32)
+        # 传感器噪声：高斯 + 信号相关，同样使用预采样随机场
+        noise_field = state.get("noise_field")
+        if isinstance(noise_field, np.ndarray) and noise_field.shape[:2] == out.shape[:2]:
+            out += noise_field
         shot = float(state.get("shot_strength", 0.0) or 0.0)
-        if shot > 0.0:
-            out += (self.rng.normal(0.0, 1.0, out.shape).astype(np.float32)
-                    * np.sqrt(np.clip(out, 0.0, 255.0)) * shot)
+        shot_field = state.get("shot_field")
+        if (shot > 0.0 and isinstance(shot_field, np.ndarray)
+                and shot_field.shape[:2] == out.shape[:2]):
+            out += (shot_field * np.sqrt(np.clip(out, 0.0, 255.0)) * shot)
 
-        # 椒盐噪声：极稀疏
-        sp = float(state.get("sp_amount", 0.0) or 0.0)
-        if sp > 0.0:
-            n = int(sp * out.shape[0] * out.shape[1])
-            if n > 0:
-                ys = self.rng.integers(0, out.shape[0], n)
-                xs = self.rng.integers(0, out.shape[1], n)
-                vals = self.rng.choice(np.array([0.0, 255.0], np.float32), n)
+        # 椒盐噪声：极稀疏（预采样位置与取值）
+        ys = state.get("sp_ys")
+        xs = state.get("sp_xs")
+        vals = state.get("sp_vals")
+        if (isinstance(ys, np.ndarray) and isinstance(xs, np.ndarray)
+                and isinstance(vals, np.ndarray) and ys.size > 0):
+            valid = ((ys >= 0) & (ys < out.shape[0])
+                     & (xs >= 0) & (xs < out.shape[1]))
+            if bool(np.all(valid)):
                 out[ys, xs, :] = vals[:, None]
 
         out = np.clip(out, 0.0, 255.0).astype(np.uint8)
@@ -688,6 +725,10 @@ class DocumentDegrader:
                     ) -> Tuple[np.ndarray, Optional[np.ndarray], Dict[str, float]]:
         """对带章图像做完整退化，返回 (图像, 几何对齐后的 mask, 操作记录)。"""
         src = _as_bgr(image)
+        state_size = (int(state.get("h", -1)), int(state.get("w", -1)))
+        if tuple(src.shape[:2]) != state_size:
+            raise ValueError("图像尺寸 {} 与 state 尺寸 {} 不一致".format(
+                tuple(src.shape[:2]), state_size))
         out = self.apply_geometry(src, state, "image")
 
         mask_geo: Optional[np.ndarray] = None
@@ -700,6 +741,28 @@ class DocumentDegrader:
         out = self.apply_seal_effects(out, mask_geo, state, pure_seal=False)
         out = self.apply_photometric(out, state)
         return out, mask_geo, dict(state.get("ops", {}))  # type: ignore[arg-type]
+
+    def apply_label(self, label: np.ndarray, state: Dict[str, object],
+                    kind: str = "label_image") -> np.ndarray:
+        """对干净文档 GT / 标签图做退化。
+
+        - ``label_image``：几何变换 + 与 image **同步**的光度/噪声退化。
+          所有随机场已在 state 中预采样，因此背景退化与 image 完全一致，
+          两者差异只来自印章本身。
+        - ``label_map``：只做最近邻几何变换，不做光度退化。
+        """
+        if kind == "image":
+            kind = "label_image"
+        elif kind == "map":
+            kind = "label_map"
+        state_size = (int(state.get("h", -1)), int(state.get("w", -1)))
+        if tuple(label.shape[:2]) != state_size:
+            raise ValueError("label 尺寸 {} 与 state 尺寸 {} 不一致，无法同步退化".format(
+                tuple(label.shape[:2]), state_size))
+        out = self.apply_geometry(label, state, kind)
+        if kind == "label_image":
+            out = self.apply_photometric(out, state)
+        return out
 
     def apply_seal_image(self, seal: np.ndarray,
                          state: Optional[Dict[str, object]] = None

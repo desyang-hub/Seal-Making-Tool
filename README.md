@@ -286,8 +286,9 @@ dataset_split/
   都很小，预设 `aged` 才会稍强；
 - **多流一致**：`images` / `labels` / `masks` / `seals` 共享同一次几何变换；
   `masks` 只用最近邻并重新二值化，不会产生中间灰度；
-- **GT 不被污染**：`labels` 默认只做几何对齐，不叠加噪声/模糊/JPEG，保证它仍是
-  可学习的无印章目标；
+- **image / label 同步退化**：`labels` 默认与 `images` 使用同一个 state 同步退化
+  （同一套几何、光照、模糊、噪声、污渍、JPEG 参数，同一组随机场），两者差异只来自
+  印章本身；需要 GT 保持干净时改用 `--label-mode align`；
 - **混合预设**：默认 `--preset mix`，按权重给每张样本分配不同退化强度，而不是
   整库只用一种；同一张图的 image / label / mask 使用同一个预设和同一次几何变换；
 - **可复现**：`--seed` + 文件名派生稳定子种子，与进程数、任务顺序无关。
@@ -298,20 +299,16 @@ dataset_split/
 dataset/                     dataset_degraded/
 ├── images/   # 必选          ├── images/   # 完整退化（LQ）
 ├── masks/    # 可选          ├── masks/    # 几何对齐后的掩膜
-├── labels/   # 可选          ├── labels/   # 默认只做几何对齐
+├── labels/   # 可选          ├── labels/   # 默认与 image 同步退化
 └── seals/    # 可选          └── seals/    # 默认只做几何对齐
 ```
 
 > 在印章去除任务中，`labels/` 是**无印章文档 GT**（v2 的 `clean/`）。
-> 默认 `--label-mode align` 只做几何对齐，不向 GT 添加噪声/模糊/JPEG；
-> 如果希望 GT 与输入保持同一扫描域（只差一枚印章），用
-> `--label-mode degrade --label-kind image`。若 `labels` 是分割标签图，
-> 保持 `align` 或 `none`，避免光度退化。
->
-> 两种常见组合：
-> - **GT 绝对干净**：合成时加 `--no-doc-aug`，退化时 `--label-mode align`；
-> - **GT 与输入同域**：合成保持默认文档增强，退化时
->   `--label-mode degrade --label-kind image`。
+> 默认 `--label-mode sync`：`images` 与图像型 `labels` 共用同一个 state，几何、
+> 光照、模糊、颗粒、高斯/信号相关/椒盐噪声、污渍、JPEG 参数与随机场完全一致，
+> 因此同一位置只有印章本身不同。若希望 GT 保持绝对干净，使用
+> `--label-mode align`（只做几何对齐）；分割标签图会走 `label_map` 分支，
+> 只做最近邻几何变换，不叠加光度退化。
 
 **一站式（推荐）**：先按 v2 合成，再退化，最后删除中间结果：
 
@@ -351,7 +348,7 @@ python batch_degenerate.py \
 python batch_degenerate.py ... --preset mild,scan,photo \
     --preset-weights mild:2,scan:3,photo:1
 
-# 纯印章也做墨量退化；labels 只做几何对齐
+# 纯印章也做墨量退化；labels 默认与 image 同步退化
 python batch_degenerate.py \
     --images dataset/images --masks dataset/masks \
     --labels dataset/clean --seals dataset/seals \
@@ -367,7 +364,7 @@ python batch_degenerate.py --images dataset/images -o preview_out \
 | `--preset` | `mix` | `mix` / 单个预设 / 逗号列表，如 `mild,scan,photo` |
 | `--preset-weights` | 见下 | 混合权重，如 `mild:3,scan:4,photo:2,copy:1,aged:1` |
 | `--seed` | `None` | 固定种子后结果可复现 |
-| `--label-mode` | `align` | `align` 只几何对齐（GT 推荐）；`degrade` 对图像型 label 追加与输入同参数的光度退化；`none` 原样复制 |
+| `--label-mode` | `sync` | `sync` 与 image 使用同一套参数/随机场同步退化（默认）；`degrade` 为旧别名；`align` 只几何对齐；`none` 原样复制 |
 | `--label-kind` | `auto` | `image`（干净文档图）/ `map`（分割标签图）；`auto` 按通道数和颜色种类判断 |
 | `--seal-mode` | `align` | `align` 只几何对齐；`degrade` 追加印章墨量调制；`none` 原样复制 |
 | `--ext` | `.png` | 输出后缀，默认无损 PNG |

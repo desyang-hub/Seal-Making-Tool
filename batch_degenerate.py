@@ -10,9 +10,10 @@
     ├── labels/   # 可选：干净文档 / 标签图（GT）
     └── seals/    # 可选：纯印章图
 
-输出结构与输入一致，默认保存为 PNG，避免二次 JPEG 压缩。只有 ``images``
-会做完整的光照/噪声/压缩退化；``labels`` / ``masks`` 默认只做几何对齐，
-``seals`` 可通过 ``--seal-mode degrade`` 单独做墨量调制。
+输出结构与输入一致，默认保存为 PNG，避免二次 JPEG 压缩。默认
+``images`` 与图像型 ``labels`` 共用同一个 state 同步退化（几何、光照、模糊、
+噪声、污渍、JPEG 参数完全一致，随机场也完全一致），两者差异只来自印章本身；
+``masks`` 只做几何对齐；``seals`` 可通过 ``--seal-mode degrade`` 单独做墨量调制。
 
 用法::
 
@@ -302,10 +303,11 @@ def _process(task: Tuple[str, str, Optional[str], Optional[str],
                 kind = "label_image"
             elif kind == "map":
                 kind = "label_map"
-            out_label = deg.apply_geometry(label, state, kind)
-            if (label_mode == "degrade" and kind == "label_image"
-                    and out_label.ndim == 3 and out_label.shape[2] == 3):
-                out_label = deg.apply_photometric(out_label, state)
+            if label_mode in ("sync", "degrade"):
+                # image 与 label 共用同一个 state：几何 + 全局随机场完全同步
+                out_label = deg.apply_label(label, state, kind)
+            else:
+                out_label = deg.apply_geometry(label, state, kind)
             _imwrite(_out_path(out_root, "labels", key, out_ext), out_label)
 
         if seal is not None and seal_mode != "none":
@@ -522,11 +524,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="随机种子；相同 seed + 文件名结果可复现")
     parser.add_argument("-j", "--workers", type=int, default=0,
                         help="进程数，0=自动（最多 8），1=单进程")
-    parser.add_argument("--label-mode", choices=["align", "degrade", "none"],
-                        default="align",
-                        help="labels 处理方式：align 只做几何对齐（GT 推荐），"
-                             "degrade 对图像型 label 追加与输入同参数的光度退化，"
-                             "none 原样复制")
+    parser.add_argument("--label-mode",
+                        choices=["sync", "degrade", "align", "none"],
+                        default="sync",
+                        help="labels 处理方式：sync 与 image 使用同一套退化参数/"
+                             "随机场同步退化（默认），degrade 为 sync 的旧别名，"
+                             "align 只做几何对齐，none 原样复制")
     parser.add_argument("--label-kind", choices=["auto", "image", "map"],
                         default="auto", help="labels 类型，默认自动判断")
     parser.add_argument("--seal-mode", choices=["none", "align", "degrade"],
