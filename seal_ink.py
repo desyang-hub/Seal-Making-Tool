@@ -3,8 +3,8 @@
 
 包含：
 1. 单张印章印泥化：``degrade_seal_to_paper`` / ``process_sample``；
-2. 批量数据集生成：``build_ink_dataset``（多进程并行）；
-3. 命令行入口：``python seal_ink.py --seals ... --docs ... -o output``。
+2. 批量印章印泥化：``build_ink_dataset``（多进程并行，只输出印章 + mask）；
+3. 命令行入口：``python seal_ink.py --seals ... -o output``。
 """
 
 from __future__ import annotations
@@ -35,6 +35,8 @@ class SealInkConfig:
     drop_p: float = 0.05
     illum_strength: float = 0.6
     noise_gain: float = 1.0
+    # 未提供背景参考（bg_patch=None）时使用的默认噪声标准差
+    noise_sigma: float = 2.0
 
 
 # ------------------------------------------------------------------
@@ -149,13 +151,25 @@ def estimate_illumination(bg_patch, strength=0.6, max_gain=0.25, max_side=256) -
     return np.clip(illum, 1.0 - max_gain, 1.0 + max_gain).astype(np.float32)
 
 
+def sample_illumination_field(rng, shape, strength=0.6, max_gain=0.25,
+                              coarse=4) -> np.ndarray:
+    """无背景参考时合成一个低频光照场，归一化到 1 附近。"""
+    h, w = shape[:2]
+    ch, cw = max(2, min(coarse, h)), max(2, min(coarse, w))
+    base = rng.uniform(1.0 - max_gain, 1.0 + max_gain,
+                       size=(ch, cw)).astype(np.float32)
+    field = cv2.resize(base, (w, h), interpolation=cv2.INTER_CUBIC)
+    field = 1.0 + float(strength) * (field - 1.0)
+    return np.clip(field, 1.0 - max_gain, 1.0 + max_gain).astype(np.float32)
+
+
 # ------------------------------------------------------------------
 # 主函数：印泥化
 # ------------------------------------------------------------------
 def degrade_seal_to_paper(
     seal: np.ndarray,
     mask: np.ndarray,
-    bg_patch: np.ndarray,
+    bg_patch: Optional[np.ndarray],
     rng: np.random.Generator,
     density_range=(0.65, 1.0),
     bleed_sigma=(0.8, 2.0),
@@ -166,16 +180,23 @@ def degrade_seal_to_paper(
     return_uint8=True,
     config: Optional[SealInkConfig] = None,
 ):
-    """把"设计稿印章"退化成"印泥盖在纸上"。
+    """把"设计稿印章"退化成"印泥盖在纸上"（只做印章退化，不做合成）。
 
     传入 ``config`` 时使用配置中的参数，其余单个参数将被忽略。
 
+    Args:
+        seal: 设计稿印章图。
+        mask: 印章掩膜（0/1、0/255 或 float 均可）。
+        bg_patch: 可选的背景参考块，用于估计噪声/光照；
+            为 ``None`` 时使用 ``config.noise_sigma`` 和合成低频光照。
+        rng: 随机数生成器。
+
     Returns:
         seal_deg:   BGR uint8（或 float32，看 return_uint8），已含噪声/光照；
-        alpha_soft: float32 [0,1]，**物理覆盖度**，直接用于 alpha blend。
+        alpha_soft: float32 [0,1]，**物理覆盖度 mask**，包含浓淡/渗染/飞白/膨胀。
 
-    注意：alpha_soft 已经包含了"浓淡/渗染/飞白/膨胀"的全部信息，
-    下游不要再从 seal 颜色反推 alpha（会重复编码）。
+    注意：alpha_soft 已经包含了全部印章退化信息，下游合成时直接用它做
+    alpha blend，不要再从 seal 颜色反推 alpha。
     """
     if config is not None:
         density_range = config.density_range
@@ -184,14 +205,24 @@ def degrade_seal_to_paper(
         drop_p = config.drop_p
         illum_strength = config.illum_strength
         noise_gain = config.noise_gain
+        noise_sigma = config.noise_sigma
+    else:
+        noise_sigma = 2.0
 
     seal_f = _as_bgr_float(seal)                 # H×W×3 float32
     alpha = _to_float_mask(mask)                 # H×W float32
-    bg_f = _as_bgr_float(bg_patch)
     h, w = alpha.shape
 
-    if bg_f.shape[:2] != (h, w):
-        bg_f = cv2.resize(bg_f, (w, h), interpolation=cv2.INTER_LINEAR)
+    if bg_patch is not None:
+        bg_f = _as_bgr_float(bg_patch)
+        if bg_f.shape[:2] != (h, w):
+            bg_f = cv2.resize(bg_f, (w, h), interpolation=cv2.INTER_LINEAR)
+        bg_noise = estimate_local_noise(bg_patch)
+        illum = estimate_illumination(bg_patch, strength=float(illum_strength))
+    else:
+        bg_noise = float(noise_sigma)
+        illum = sample_illumination_field(
+            rng, (h, w), strength=float(illum_strength))
 
     # --- 1) 浓淡不均：乘到 alpha 上（颜色不动，靠覆盖度表达浓淡） ---
     density = sample_ink_density_field(rng, (h, w),
@@ -206,13 +237,11 @@ def degrade_seal_to_paper(
     alpha = alpha * sample_speckle_field(rng, (h, w), drop_p=float(drop_p))
 
     # --- 4) 噪声匹配：印章区域也有和背景同量级的噪声 ---
-    bg_noise = estimate_local_noise(bg_patch)
     noise = rng.normal(0.0, bg_noise * float(noise_gain),
                        size=seal_f.shape).astype(np.float32)
     seal_f = seal_f + noise
 
     # --- 5) 光照匹配：印章区域受同一低频光照调制 ---
-    illum = estimate_illumination(bg_patch, strength=float(illum_strength))
     seal_f = seal_f * illum[..., None]
 
     seal_f = np.clip(seal_f, 0, 255)
@@ -238,73 +267,61 @@ def derive_mask_from_seal(seal: np.ndarray, threshold: int = 245) -> np.ndarray:
     return fg.astype(np.uint8) * 255
 
 
-def compose_seal(bg_patch: np.ndarray, seal_deg: np.ndarray,
-                 alpha_soft: np.ndarray) -> np.ndarray:
-    """用物理覆盖度 alpha_soft 把印泥化印章合成到背景上。"""
-    bg_f = _as_bgr_float(bg_patch)
-    seal_f = _as_bgr_float(seal_deg)
-    a = np.clip(alpha_soft.astype(np.float32), 0.0, 1.0)
-    if a.ndim == 3:
-        a = a[:, :, 0]
-    if a.shape != bg_f.shape[:2]:
-        a = cv2.resize(a, (bg_f.shape[1], bg_f.shape[0]),
-                       interpolation=cv2.INTER_LINEAR)
-    if seal_f.shape[:2] != bg_f.shape[:2]:
-        seal_f = cv2.resize(seal_f, (bg_f.shape[1], bg_f.shape[0]),
-                            interpolation=cv2.INTER_LINEAR)
-    a = a[:, :, None]
-    out = bg_f * (1.0 - a) + seal_f * a
-    return np.clip(out, 0.0, 255.0).astype(np.uint8)
-
-
 def process_sample(
     seal: np.ndarray,
     mask: Optional[np.ndarray],
-    doc: np.ndarray,
     rng: np.random.Generator,
+    doc: Optional[np.ndarray] = None,
     config: Optional[SealInkConfig] = None,
 ) -> Dict[str, np.ndarray]:
-    """单张印章印泥化 + 随机背景裁剪 + 合成。
+    """单张印章印泥化退化，只输出退化后的印章与对应 mask。
+
+    Args:
+        seal: 设计稿印章图。
+        mask: 印章 mask；``None`` 时自动从印章图推导。
+        rng: 随机数生成器。
+        doc: 可选的真实文档图，用于裁一块同尺寸背景估计噪声/光照；
+            为 ``None`` 时使用 ``config.noise_sigma`` 和合成低频光照。
+        config: 印泥化参数。
 
     Returns:
         dict:
-        - ``image``: 带章文档（BGR uint8）
-        - ``label``: 干净背景块（BGR uint8）
-        - ``seal``:  印泥化后的印章（BGR uint8）
-        - ``alpha``: 物理覆盖度 float32 [0,1]
-        - ``mask``:  二值印章掩膜 uint8 0/255
+        - ``seal``: 印泥化后的印章（BGR uint8）
+        - ``mask``: 对应的物理覆盖度 mask（float32 [0,1]）
     """
     seal_bgr = _as_bgr_float(seal)
     h, w = seal_bgr.shape[:2]
     if mask is None:
-        mask_u8 = derive_mask_from_seal(seal)
+        mask_in = derive_mask_from_seal(seal)
     else:
-        mask_u8 = normalize_mask(mask)
-        if mask_u8.shape[:2] != (h, w):
-            mask_u8 = cv2.resize(mask_u8, (w, h), interpolation=cv2.INTER_NEAREST)
+        m = mask
+        if m.ndim == 3:
+            m = cv2.cvtColor(m[:, :, :3], cv2.COLOR_BGR2GRAY)
+        mask_in = _to_float_mask(m)
+        if mask_in.shape[:2] != (h, w):
+            is_binary = bool(np.all((mask_in == 0.0) | (mask_in == 1.0)))
+            interp = cv2.INTER_NEAREST if is_binary else cv2.INTER_LINEAR
+            mask_in = cv2.resize(mask_in, (w, h), interpolation=interp)
 
-    doc_f = _as_bgr_float(doc)
-    dh, dw = doc_f.shape[:2]
-    if dh < h or dw < w:
-        scale = max(h / float(dh), w / float(dw))
-        new_w = max(w, int(np.ceil(dw * scale)))
-        new_h = max(h, int(np.ceil(dh * scale)))
-        doc_f = cv2.resize(doc_f, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    bg_patch = None
+    if doc is not None:
+        doc_f = _as_bgr_float(doc)
         dh, dw = doc_f.shape[:2]
+        if dh < h or dw < w:
+            scale = max(h / float(dh), w / float(dw))
+            new_w = max(w, int(np.ceil(dw * scale)))
+            new_h = max(h, int(np.ceil(dh * scale)))
+            doc_f = cv2.resize(doc_f, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+            dh, dw = doc_f.shape[:2]
+        y1 = int(rng.integers(0, dh - h + 1))
+        x1 = int(rng.integers(0, dw - w + 1))
+        bg_patch = np.clip(doc_f[y1:y1 + h, x1:x1 + w], 0, 255).astype(np.uint8).copy()
 
-    y1 = int(rng.integers(0, dh - h + 1))
-    x1 = int(rng.integers(0, dw - w + 1))
-    bg_patch = np.clip(doc_f[y1:y1 + h, x1:x1 + w], 0, 255).astype(np.uint8).copy()
-
-    seal_deg, alpha_soft = degrade_seal_to_paper(
-        seal, mask_u8, bg_patch, rng, config=config)
-    image = compose_seal(bg_patch, seal_deg, alpha_soft)
+    seal_deg, mask_soft = degrade_seal_to_paper(
+        seal, mask_in, bg_patch, rng, config=config)
     return {
-        "image": image,
-        "label": bg_patch,
         "seal": seal_deg,
-        "alpha": alpha_soft.astype(np.float32),
-        "mask": mask_u8,
+        "mask": mask_soft.astype(np.float32),
     }
 
 
@@ -380,7 +397,7 @@ _DOC_CACHE: "OrderedDict[str, np.ndarray]" = OrderedDict()
 
 
 def _init_worker(config: SealInkConfig, out_root: str, docs: List[str],
-                 cache_size: int, alpha_npy: bool) -> None:
+                 cache_size: int, mask_npy: bool) -> None:
     _WORKER.clear()
     _DOC_CACHE.clear()
     _WORKER.update({
@@ -388,7 +405,7 @@ def _init_worker(config: SealInkConfig, out_root: str, docs: List[str],
         "out_root": out_root,
         "docs": docs,
         "cache_size": cache_size,
-        "alpha_npy": alpha_npy,
+        "mask_npy": mask_npy,
     })
     cv2.setNumThreads(1)
 
@@ -413,48 +430,45 @@ def _process(task: Tuple[str, str, Optional[str], Optional[int]]):
         mask = read_image(mask_path, cv2.IMREAD_UNCHANGED) if mask_path else None
 
         docs = _WORKER["docs"]
-        doc_path = docs[int(rng.integers(0, len(docs)))]  # type: ignore[index]
-        doc = _cached_doc(doc_path)
-        res = process_sample(seal, mask, doc, rng,
+        doc = None
+        if docs:
+            doc_path = docs[int(rng.integers(0, len(docs)))]  # type: ignore[index]
+            doc = _cached_doc(doc_path)
+
+        res = process_sample(seal, mask, rng, doc=doc,
                              config=_WORKER["config"])  # type: ignore[arg-type]
 
         out_root = str(_WORKER["out_root"])
-        write_image(_out_path(out_root, "images", name), res["image"])
-        write_image(_out_path(out_root, "labels", name), res["label"])
         write_image(_out_path(out_root, "seals", name), res["seal"])
-        alpha_u8 = np.clip(res["alpha"] * 255.0 + 0.5, 0, 255).astype(np.uint8)
-        write_image(_out_path(out_root, "alphas", name), alpha_u8)
-        write_image(_out_path(out_root, "masks", name), res["mask"])
+        mask_u8 = np.clip(res["mask"] * 255.0 + 0.5, 0, 255).astype(np.uint8)
+        write_image(_out_path(out_root, "masks", name), mask_u8)
 
-        if bool(_WORKER["alpha_npy"]):
-            npy_path = _out_path(out_root, "alphas_npy", name, ".npy")
+        if bool(_WORKER["mask_npy"]):
+            npy_path = _out_path(out_root, "masks_npy", name, ".npy")
             parent = os.path.dirname(npy_path)
             if parent:
                 os.makedirs(parent, exist_ok=True)
-            np.save(npy_path, res["alpha"])
+            np.save(npy_path, res["mask"])
         return name, None
     except Exception as err:  # 单样本失败只记录，不中断
         return name, "{}: {}".format(type(err).__name__, err)
 
 
-def _expected_outputs(out_root: str, name: str, alpha_npy: bool) -> List[str]:
+def _expected_outputs(out_root: str, name: str, mask_npy: bool) -> List[str]:
     paths = [
-        _out_path(out_root, "images", name),
-        _out_path(out_root, "labels", name),
         _out_path(out_root, "seals", name),
-        _out_path(out_root, "alphas", name),
         _out_path(out_root, "masks", name),
     ]
-    if alpha_npy:
-        paths.append(_out_path(out_root, "alphas_npy", name, ".npy"))
+    if mask_npy:
+        paths.append(_out_path(out_root, "masks_npy", name, ".npy"))
     return paths
 
 
 def build_ink_dataset(
     seals_dir: str,
-    docs_dir: str,
     output_dir: str,
     masks_dir: Optional[str] = None,
+    docs_dir: Optional[str] = None,
     repeat: int = 1,
     seed: Optional[int] = None,
     config: Optional[SealInkConfig] = None,
@@ -462,27 +476,27 @@ def build_ink_dataset(
     cache_size: int = 8,
     overwrite: bool = False,
     limit: int = 0,
-    alpha_npy: bool = False,
+    mask_npy: bool = False,
     save_meta: bool = True,
 ) -> Dict[str, object]:
-    """批量生成印章“印泥化”数据集（多进程）。
+    """批量生成印章“印泥化”结果（多进程），只输出印章和对应 mask。
 
     输出结构::
 
         output_dir/
-        ├── images/      # 印泥化印章合成到文档背景后的带章图
-        ├── labels/      # 对应干净背景块（GT）
-        ├── seals/       # 印泥化后的纯印章图
-        ├── alphas/      # 物理覆盖度 alpha_soft（8-bit PNG）
-        ├── masks/       # 二值印章掩膜（0/255）
-        ├── alphas_npy/  # 可选：float32 alpha（--alpha-npy）
+        ├── seals/      # 印泥化后的印章图（BGR PNG）
+        ├── masks/      # 对应的物理覆盖度 mask（8-bit PNG，0~255）
+        ├── masks_npy/  # 可选：float32 mask（--mask-npy）
         └── meta.json
+
+    不做背景裁剪与合成：如果提供了 ``docs_dir``，仅从中随机裁一块背景
+    用于估计噪声/光照；不提供时使用 ``config.noise_sigma`` 和合成光照。
 
     Args:
         seals_dir: 印章设计图文件夹（递归读取）。
-        docs_dir: 真实文档图文件夹，用于随机裁剪背景块。
         output_dir: 输出根目录。
         masks_dir: 印章 mask 文件夹；不传时自动从印章图推导。
+        docs_dir: 可选的文档图文件夹，仅用于噪声/光照参考。
         repeat: 每张印章生成的样本数。
         seed: 随机种子；每个样本由 seed + 输出名派生稳定子种子。
         config: 印泥化参数。
@@ -490,15 +504,15 @@ def build_ink_dataset(
         cache_size: 每个进程缓存的文档数（LRU）。
         overwrite: 覆盖已存在的输出。
         limit: 只处理前 N 张印章，0 表示全部。
-        alpha_npy: 是否额外保存 float32 alpha 的 .npy。
+        mask_npy: 是否额外保存 float32 mask 的 .npy。
         save_meta: 是否写 meta.json。
     """
     if not os.path.isdir(seals_dir):
         raise NotADirectoryError("印章文件夹不存在: {}".format(seals_dir))
-    if not os.path.isdir(docs_dir):
-        raise NotADirectoryError("文档文件夹不存在: {}".format(docs_dir))
     if masks_dir is not None and not os.path.isdir(masks_dir):
         raise NotADirectoryError("mask 文件夹不存在: {}".format(masks_dir))
+    if docs_dir is not None and not os.path.isdir(docs_dir):
+        raise NotADirectoryError("文档文件夹不存在: {}".format(docs_dir))
     repeat = int(repeat)
     if repeat < 1:
         raise ValueError("repeat 必须 >= 1")
@@ -515,11 +529,14 @@ def build_ink_dataset(
         raise ValueError("dilate_range 下限不能大于上限")
     if not (0.0 <= cfg.drop_p <= 1.0):
         raise ValueError("drop_p 需在 [0, 1] 内")
-    if cfg.illum_strength < 0.0 or cfg.noise_gain < 0.0:
-        raise ValueError("illum_strength / noise_gain 不能为负")
-    docs = _list_images(docs_dir)
-    if not docs:
-        raise ValueError("文档文件夹中没有图像: {}".format(docs_dir))
+    if cfg.illum_strength < 0.0 or cfg.noise_gain < 0.0 or cfg.noise_sigma < 0.0:
+        raise ValueError("illum_strength / noise_gain / noise_sigma 不能为负")
+
+    docs: List[str] = []
+    if docs_dir is not None:
+        docs = _list_images(docs_dir)
+        if not docs:
+            raise ValueError("文档文件夹中没有图像: {}".format(docs_dir))
 
     seal_rel, _ = _index_dir(seals_dir)
     mask_idx = _index_dir(masks_dir)
@@ -545,7 +562,7 @@ def build_ink_dataset(
                 continue
         for rep in range(repeat):
             name = rel_key if repeat == 1 else "{}_{:03d}".format(rel_key, rep)
-            expected = _expected_outputs(out_root, name, alpha_npy)
+            expected = _expected_outputs(out_root, name, mask_npy)
             if not overwrite and all(os.path.exists(p) for p in expected):
                 skipped += 1
                 continue
@@ -576,14 +593,14 @@ def build_ink_dataset(
             print("  进度: {}/{}".format(finished + len(failed), total))
 
     if worker_count == 1 or total == 0:
-        _init_worker(cfg, out_root, docs, cache_size, alpha_npy)
+        _init_worker(cfg, out_root, docs, cache_size, mask_npy)
         for task in tasks:
             _consume(_process(task))
     else:
         with ProcessPoolExecutor(
                 max_workers=worker_count,
                 initializer=_init_worker,
-                initargs=(cfg, out_root, docs, cache_size, alpha_npy)) as pool:
+                initargs=(cfg, out_root, docs, cache_size, mask_npy)) as pool:
             for result in pool.map(_process, tasks, chunksize=8):
                 _consume(result)
 
@@ -612,7 +629,7 @@ def build_ink_dataset(
             "streams": {
                 "seals": os.path.abspath(seals_dir),
                 "masks": os.path.abspath(masks_dir) if masks_dir else None,
-                "docs": os.path.abspath(docs_dir),
+                "docs": os.path.abspath(docs_dir) if docs_dir else None,
             },
             "summary": summary,
         }
@@ -620,7 +637,6 @@ def build_ink_dataset(
             json.dump(meta, f, ensure_ascii=False, indent=2)
 
     return summary
-
 
 # ------------------------------------------------------------------
 # CLI
@@ -645,6 +661,8 @@ def _build_config_from_args(args: argparse.Namespace) -> SealInkConfig:
         cfg.illum_strength = float(args.illum_strength)
     if args.noise_gain is not None:
         cfg.noise_gain = float(args.noise_gain)
+    if args.noise_sigma is not None:
+        cfg.noise_sigma = float(args.noise_sigma)
     return cfg
 
 
@@ -653,8 +671,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seals", required=True, help="印章设计图文件夹")
     parser.add_argument("--masks", default=None,
                         help="印章 mask 文件夹（可选；不传则从印章图推导）")
-    parser.add_argument("--docs", required=True,
-                        help="真实文档图文件夹，用于随机裁剪背景")
+    parser.add_argument("--docs", default=None,
+                        help="可选：文档图文件夹，仅用于估计噪声/光照；"
+                             "不传则使用内置合成噪声/光照")
     parser.add_argument("-o", "--output", required=True, help="输出根目录")
     parser.add_argument("--repeat", type=int, default=1,
                         help="每张印章生成的样本数")
@@ -667,8 +686,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="覆盖已存在的输出")
     parser.add_argument("--limit", type=int, default=0,
                         help="只处理前 N 张印章，0=全部")
-    parser.add_argument("--alpha-npy", action="store_true",
-                        help="额外保存 float32 alpha 的 .npy")
+    parser.add_argument("--mask-npy", "--alpha-npy", dest="mask_npy",
+                        action="store_true",
+                        help="额外保存 float32 mask 的 .npy")
     parser.add_argument("--no-meta", action="store_true", help="不写 meta.json")
     parser.add_argument("--density-min", type=float, default=None,
                         help="印泥浓淡场下限，默认 0.65")
@@ -687,7 +707,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--illum-strength", type=float, default=None,
                         help="光照匹配强度，默认 0.6")
     parser.add_argument("--noise-gain", type=float, default=None,
-                        help="噪声匹配增益，默认 1.0")
+                        help="有背景参考时的噪声匹配增益，默认 1.0")
+    parser.add_argument("--noise-sigma", type=float, default=None,
+                        help="无背景参考时的默认噪声标准差，默认 2.0")
     return parser
 
 
@@ -708,7 +730,7 @@ def main() -> None:
             cache_size=args.cache_size,
             overwrite=args.overwrite,
             limit=args.limit,
-            alpha_npy=args.alpha_npy,
+            mask_npy=args.mask_npy,
             save_meta=not args.no_meta,
         )
     except (ValueError, NotADirectoryError) as err:
