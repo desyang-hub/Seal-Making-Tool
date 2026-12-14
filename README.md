@@ -12,6 +12,7 @@
 | [`split_dataset.py`](split_dataset.py) | 按比例把数据集划分为 train / val / test |
 | [`batch_degenerate.py`](batch_degenerate.py) | 对合成数据集做受控的真实感退化（扫描 / 拍照 / 复印 / 老化） |
 | [`build_realistic_dataset.py`](build_realistic_dataset.py) | 一站式：v2 合成 + 受控退化 |
+| [`seal_ink.py`](seal_ink.py) | 印章“印泥化”：浓淡、渗染、飞白、噪声/光照匹配，支持批量多进程 |
 | [`degrade/`](degrade/) | 退化引擎：几何、光照、纸张纹理、传感器噪声、印章墨量调制 |
 
 ## 目录结构
@@ -26,6 +27,8 @@
 ├── split_dataset.py          # 数据集划分 train/val/test
 ├── batch_degenerate.py       # 数据集真实感退化（批处理）
 ├── build_realistic_dataset.py # 一站式：合成 + 退化
+├── seal_ink.py               # 印章“印泥化”核心 + 批量多进程 CLI
+├── test.py                   # 单张印泥化示例
 ├── degrade/
 │   ├── realistic.py          # 受控退化引擎（核心）
 │   ├── degenerate.py         # 旧接口兼容层
@@ -429,6 +432,77 @@ python -m degrade.stats real_docs dataset/images dataset_degraded/images \
 
 旧接口 `from degrade.degenerate import apply_random_aging_degradation` 仍然可用，
 内部已改为调用新引擎；新代码建议直接用 `degrade.realistic`。
+
+### 6. 印章“印泥化”
+
+`seal_ink.py` 把设计稿印章退化成“印泥盖在纸上”的统计：
+
+- 浓淡不均：低频 + 中频墨量场乘到覆盖度 alpha 上；
+- 边缘渗染：软 alpha + 高斯模糊 + 轻微膨胀；
+- 飞白 / 缺墨：块状随机场削弱局部覆盖度；
+- 噪声/光照匹配：从随机裁出的真实文档背景估计噪声标准差和低频光照场；
+- 合成：用物理覆盖度 `alpha_soft` 做 alpha blend，不从印章颜色反推 alpha。
+
+输出结构（`repeat=1` 时文件名为 `{stem}.png`，`repeat>1` 时为 `{stem}_{rep:03d}.png`）：
+
+```
+output/
+├── images/      # 印泥化印章合成到文档背景后的带章图
+├── labels/      # 对应干净背景块（GT）
+├── seals/       # 印泥化后的纯印章图
+├── alphas/      # 物理覆盖度 alpha_soft（8-bit PNG）
+├── masks/       # 二值印章掩膜（0/255）
+├── alphas_npy/  # 可选：float32 alpha（--alpha-npy）
+└── meta.json    # 参数、随机种子、统计
+```
+
+批量处理（多进程）：
+
+```bash
+python seal_ink.py \
+    --seals assets/seal \
+    --masks assets/mask \
+    --docs assets/labels \
+    -o output/seal_ink_dataset \
+    --repeat 4 --seed 0 -j 8
+```
+
+不传 `--masks` 时自动从印章图推导掩膜（RGBA 用 alpha，白底图用“非白”区域）。
+`-j` 为进程数，0 自动（最多 8），1 为单进程；每个进程用 LRU 缓存文档；
+同一 `seed` 下不同进程数输出逐字节一致。
+
+Python API：
+
+```python
+from seal_ink import SealInkConfig, process_sample, build_ink_dataset, read_image
+
+# 单样本
+res = process_sample(seal, mask, doc, rng, config=SealInkConfig())
+res["image"], res["label"], res["seal"], res["alpha"], res["mask"]
+
+# 批量
+summary = build_ink_dataset(
+    "assets/seal", "assets/labels", "output/seal_ink_dataset",
+    masks_dir="assets/mask", repeat=4, seed=0,
+    config=SealInkConfig(), workers=8,
+)
+```
+
+可用 CLI 参数覆盖印泥化参数：`--density-min/max`、`--bleed-min/max`、
+`--dilate-min/max`、`--drop-p`、`--illum-strength`、`--noise-gain`。
+单张示例见 [`test.py`](test.py)。
+
+`seal_ink.py` 的输出目录可直接接现有同步退化流程（`images` / `labels` / `masks`
+同名配对）：
+
+```bash
+python batch_degenerate.py \
+    --images output/seal_ink_dataset/images \
+    --masks output/seal_ink_dataset/masks \
+    --labels output/seal_ink_dataset/labels \
+    -o output/seal_ink_degraded \
+    --preset mix --seed 0 -j 8
+```
 
 ## 注意事项
 
