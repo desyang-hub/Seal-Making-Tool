@@ -10,6 +10,9 @@
 | [`synthesize_dataset_v1.py`](synthesize_dataset_v1.py) | 百分比（Alpha）融合版数据集合成，印章会覆盖背景文字 |
 | [`synthesize_dataset_v2.py`](synthesize_dataset_v2.py) | 颜色/墨量解耦版：更真实的印泥覆盖、按印章尺寸裁剪融合与文档域增强 |
 | [`split_dataset.py`](split_dataset.py) | 按比例把数据集划分为 train / val / test |
+| [`batch_degenerate.py`](batch_degenerate.py) | 对合成数据集做受控的真实感退化（扫描 / 拍照 / 复印 / 老化） |
+| [`build_realistic_dataset.py`](build_realistic_dataset.py) | 一站式：v2 合成 + 受控退化 |
+| [`degrade/`](degrade/) | 退化引擎：几何、光照、纸张纹理、传感器噪声、印章墨量调制 |
 
 ## 目录结构
 
@@ -21,6 +24,13 @@
 ├── synthesize_dataset_v1.py  # 合成数据集：百分比融合版
 ├── synthesize_dataset_v2.py  # 合成数据集：颜色/墨量解耦版
 ├── split_dataset.py          # 数据集划分 train/val/test
+├── batch_degenerate.py       # 数据集真实感退化（批处理）
+├── build_realistic_dataset.py # 一站式：合成 + 退化
+├── degrade/
+│   ├── realistic.py          # 受控退化引擎（核心）
+│   ├── degenerate.py         # 旧接口兼容层
+│   ├── preview.py            # 退化预设对比预览
+│   └── stats.py              # 真实/合成/退化数据域指标对比
 └── README.md
 ```
 
@@ -261,6 +271,167 @@ dataset_split/
 | `overwrite` | `False` | 输出目录非空时需显式开启，只会清理其中的 train/val/test |
 
 划分以同名三件套为一个样本；缺少 `masks` 或 `clean` 的样本会被跳过并记录在 `summary["skipped"]`。`boxes/` 是可选子目录：存在时按同名 stem 一起迁移，某个样本缺少 bbox 时只跳过该 bbox（记录在 `summary["optional_missing"]`），不影响样本划分。
+
+### 5. 真实感退化（推荐在合成之后执行）
+
+`degrade/realistic.py` 把“加噪”拆成一组建模过的、有上限的操作，避免早期脚本
+（把 `0/255` 掩膜当 `0/1`、按 mask 重绘纯色印章、较强运动模糊/降采样/泛黄）
+把合成图变成与常见文档差异过大的“另一类数据”。
+
+核心约束：
+
+- **不重绘印章**：只在原图上做墨量不均、局部缺墨、边缘轻微晕染，保留印章文字、
+  边缘和压住的正文；
+- **参数有界**：旋转一般 ≤0.5°、降采样 ≥0.88、JPEG 质量 ≥75、色偏和污渍幅度
+  都很小，预设 `aged` 才会稍强；
+- **多流一致**：`images` / `labels` / `masks` / `seals` 共享同一次几何变换；
+  `masks` 只用最近邻并重新二值化，不会产生中间灰度；
+- **GT 不被污染**：`labels` 默认只做几何对齐，不叠加噪声/模糊/JPEG，保证它仍是
+  可学习的无印章目标；
+- **混合预设**：默认 `--preset mix`，按权重给每张样本分配不同退化强度，而不是
+  整库只用一种；同一张图的 image / label / mask 使用同一个预设和同一次几何变换；
+- **可复现**：`--seed` + 文件名派生稳定子种子，与进程数、任务顺序无关。
+
+输入/输出约定（按文件名 stem 自动配对）：
+
+```
+dataset/                     dataset_degraded/
+├── images/   # 必选          ├── images/   # 完整退化（LQ）
+├── masks/    # 可选          ├── masks/    # 几何对齐后的掩膜
+├── labels/   # 可选          ├── labels/   # 默认只做几何对齐
+└── seals/    # 可选          └── seals/    # 默认只做几何对齐
+```
+
+> 在印章去除任务中，`labels/` 是**无印章文档 GT**（v2 的 `clean/`）。
+> 默认 `--label-mode align` 只做几何对齐，不向 GT 添加噪声/模糊/JPEG；
+> 如果希望 GT 与输入保持同一扫描域（只差一枚印章），用
+> `--label-mode degrade --label-kind image`。若 `labels` 是分割标签图，
+> 保持 `align` 或 `none`，避免光度退化。
+>
+> 两种常见组合：
+> - **GT 绝对干净**：合成时加 `--no-doc-aug`，退化时 `--label-mode align`；
+> - **GT 与输入同域**：合成保持默认文档增强，退化时
+>   `--label-mode degrade --label-kind image`。
+
+**一站式（推荐）**：先按 v2 合成，再退化，最后删除中间结果：
+
+```bash
+python build_realistic_dataset.py docs seals -o dataset_real \
+    --repeat 10 --seed 0 -j 8 --preset mix --cleanup
+```
+
+等价的分步命令：
+
+```bash
+python synthesize_dataset_v2.py docs seals -o dataset_synth --repeat 10 --seed 0 -j 8
+python batch_degenerate.py --images dataset_synth/images \
+    --masks dataset_synth/masks --labels dataset_synth/clean \
+    -o dataset_real --preset mix --seed 0 -j 8
+```
+
+自定义混合比例（不写时默认 `mild:3,scan:4,photo:2,copy:1,aged:1`）：
+
+```bash
+python batch_degenerate.py ... --preset mix \
+    --preset-weights mild:2,scan:4,photo:2,copy:1,aged:1
+```
+
+单独对已有数据退化：
+
+```bash
+# 默认混合多种预设
+python batch_degenerate.py \
+    --images dataset/images \
+    --masks dataset/masks \
+    --labels dataset/clean \
+    -o dataset_degraded \
+    --preset mix --seed 0 -j 8
+
+# 只用其中几种，并自定义权重
+python batch_degenerate.py ... --preset mild,scan,photo \
+    --preset-weights mild:2,scan:3,photo:1
+
+# 纯印章也做墨量退化；labels 只做几何对齐
+python batch_degenerate.py \
+    --images dataset/images --masks dataset/masks \
+    --labels dataset/clean --seals dataset/seals \
+    -o dataset_degraded --seal-mode degrade
+
+# 先拿 20 张看效果
+python batch_degenerate.py --images dataset/images -o preview_out \
+    --preset mix --limit 20 --overwrite
+```
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--preset` | `mix` | `mix` / 单个预设 / 逗号列表，如 `mild,scan,photo` |
+| `--preset-weights` | 见下 | 混合权重，如 `mild:3,scan:4,photo:2,copy:1,aged:1` |
+| `--seed` | `None` | 固定种子后结果可复现 |
+| `--label-mode` | `align` | `align` 只几何对齐（GT 推荐）；`degrade` 对图像型 label 追加与输入同参数的光度退化；`none` 原样复制 |
+| `--label-kind` | `auto` | `image`（干净文档图）/ `map`（分割标签图）；`auto` 按通道数和颜色种类判断 |
+| `--seal-mode` | `align` | `align` 只几何对齐；`degrade` 追加印章墨量调制；`none` 原样复制 |
+| `--ext` | `.png` | 输出后缀，默认无损 PNG |
+| `--overwrite` | `False` | 默认跳过已存在的输出 |
+| `--limit` | `0` | 只处理前 N 张 |
+| `-j` / `--workers` | `0` | 0 自动（最多 8），1 单进程 |
+
+预设强度（均为受控范围，不是“越强越好”）：
+
+| 预设 | 默认权重 | 适用场景 | 主要变化 |
+| --- | --- | --- | --- |
+| `mild` | 3 | 高质量扫描 | 轻微旋转、噪声、JPEG |
+| `scan` | 4 | 普通办公扫描 | 小角度、轻模糊、传感器噪声、轻色偏 |
+| `photo` | 2 | 手机拍照 | 光照不均、暗角、透视、噪声稍强 |
+| `copy` | 1 | 复印 / 二次扫描 | 对比度更高、缺墨更明显 |
+| `aged` | 1 | 老旧纸张 | 泛黄和污渍稍强，但仍限制在可读范围内 |
+
+`--preset mix` 使用“最大余数法”按权重计算各预设数量，再用 `--seed` 打乱到具体
+文件，因此既不会整库只有一种风格，也能在样本数足够时保证每种预设至少出现一次。
+未在 `--preset-weights` 中列出的预设权重为 0，因此
+`--preset mix --preset-weights mild:2,scan:2,photo:1` 等价于只启用这三类。
+实际分布会写入 `meta.json` 的 `preset_counts` / `preset_weights`，便于论文复现。
+单张样本的预设由整批分配结果决定，和进程数、任务顺序无关。
+
+Python API：
+
+```python
+from degrade.realistic import DocumentDegrader, preset, degrade_image
+
+# 单图
+out, mask_out = degrade_image(image, mask, preset_name="scan", seed=0)
+
+# 多流共享同一次退化
+deg = DocumentDegrader(preset("scan"), seed=0)
+state = deg.sample_state(h, w)
+out_image, out_mask, ops = deg.apply_image(image, state, mask)
+out_label = deg.apply_geometry(label, state, "label_image")  # 或 label_map
+out_seal = deg.apply_seal_image(pure_seal, state)
+```
+
+可视化调参：
+
+```bash
+python -m degrade.preview --images dataset/images --masks dataset/masks \
+    -o preview --count 4 --presets mild,scan,photo,copy,aged --seed 0
+```
+
+每个 `preview/preview_XXX.png` 是一行：原图 + 各预设结果。
+
+量化对比真实文档、合成图和退化图的域指标（亮度、对比度、饱和度、锐度、噪声、
+暗像素比例）：
+
+```bash
+python -m degrade.stats real_docs dataset/images dataset_degraded/images \
+    --limit 200 --json stats.json
+```
+
+建议流程：`build_realistic_dataset.py`（或 v2 合成 + `batch_degenerate.py`）→
+`degrade.stats` 对比真实文档 → 根据指标和 `degrade.preview` 调整预设。若退化后
+的亮度/对比度/噪声明显偏离真实分布，优先换更轻的预设（`mild` / `scan`），而不是
+继续增大参数。
+
+旧接口 `from degrade.degenerate import apply_random_aging_degradation` 仍然可用，
+内部已改为调用新引擎；新代码建议直接用 `degrade.realistic`。
 
 ## 注意事项
 
