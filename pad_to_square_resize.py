@@ -1,18 +1,25 @@
 # -*- coding: utf-8 -*-
-"""把印章图像与对应 mask 统一处理为 size×size（默认 256x256）。
+"""把印章图像、对应 mask（可选标签）统一处理为 size×size（默认 256x256）。
 
 流程：
   1) 以 max(h, w) 为边长，用纯色把图 pad 成正方形（原图居中）；
   2) 直接 resize 到 size×size。
-     图像 pad 默认白色 (255)，mask pad 默认黑色 (0)。
+     图像 pad 默认白色 (255)，mask pad 默认黑色 (0)，
+     标签 pad 默认 255（忽略区），均可通过参数调整。
 
 图像与 mask 按文件名 stem 配对（支持 --mask-suffix _mask）；
-输出统一为 PNG 无损，镜像输入相对目录结构。
+给 --labels 时，标签也按 stem 与图像/mask 同步配对处理（同样走最近邻，
+避免产生非法的标签值）。标签为可选项，一旦提供则必须一一匹配，
+缺失标签的样本整对跳过。输出统一为 PNG 无损，镜像输入相对目录结构。
 
 用法::
 
     # 常见：images/ 与 masks/ 两个文件夹，文件名相同
     python pad_to_square_resize.py --images images --masks masks -o out -j 8
+
+    # 额外带标签文件夹（与图像同名）
+    python pad_to_square_resize.py --images images --masks masks \
+        --labels labels -o out -j 8
 
     # 同一文件夹、mask 用 _mask 后缀区分
     python pad_to_square_resize.py --images dataset --masks dataset -o out \
@@ -20,7 +27,7 @@
 
     # 改输出尺寸 / 填充色
     python pad_to_square_resize.py --images images --masks masks -o out \
-        --size 512 --image-fill 255 --mask-fill 0
+        --size 512 --image-fill 255 --mask-fill 0 --label-fill 255
 """
 
 from __future__ import annotations
@@ -115,9 +122,16 @@ def resize_to(img: np.ndarray, size: int, is_mask: bool) -> np.ndarray:
     return cv2.resize(img, (size, size), interpolation=interp)
 
 
-def _process_pair(task: Tuple[str, str, str, str, int, int, int]) -> Tuple[str, Optional[str]]:
-    """单对图像/mask 处理，返回 (src, err)。err=None 表示成功。"""
-    img_path, mask_path, img_out, mask_out, size, image_fill, mask_fill = task
+def _process_pair(task: Tuple) -> Tuple[str, Optional[str]]:
+    """单组图像/mask/标签处理，返回 (src, err)。err=None 表示成功。
+
+    task 为
+      (img_path, mask_path, label_path, img_out, mask_out, label_out,
+       size, image_fill, mask_fill, label_fill)
+    其中 label_path / label_out 可为 None（未启用标签）。
+    """
+    (img_path, mask_path, label_path, img_out, mask_out, label_out,
+     size, image_fill, mask_fill, label_fill) = task
     try:
         img = _ensure_uint8(_imread(img_path))
         mask = _ensure_uint8(_imread(mask_path))
@@ -132,6 +146,14 @@ def _process_pair(task: Tuple[str, str, str, str, int, int, int]) -> Tuple[str, 
         os.makedirs(os.path.dirname(mask_out) or ".", exist_ok=True)
         _imwrite(img_out, img_final)
         _imwrite(mask_out, mask_final)
+
+        if label_path is not None and label_out is not None:
+            # 标签与 mask 同规则：最近邻缩放，避免插值出非法标签值
+            label = _ensure_uint8(_imread(label_path))
+            label_sq = pad_to_square(label, label_fill)
+            label_final = resize_to(label_sq, size, is_mask=True)
+            os.makedirs(os.path.dirname(label_out) or ".", exist_ok=True)
+            _imwrite(label_out, label_final)
         return img_path, None
     except Exception as err:
         return img_path, "{}: {}".format(type(err).__name__, err)
@@ -140,38 +162,64 @@ def _process_pair(task: Tuple[str, str, str, str, int, int, int]) -> Tuple[str, 
 # ------------------------------------------------------------------
 # 配对
 # ------------------------------------------------------------------
+def _find_companion(directory: str, target_stem: str) -> Optional[str]:
+    """在 directory 中按 stem 寻找任意支持的图像扩展名，找不到返回 None。"""
+    for ext in IMAGE_EXTS:
+        cand = os.path.join(directory, target_stem + ext)
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
 def build_pairs(
     images_dir: str,
     masks_dir: str,
     mask_suffix: str = "",
-) -> Tuple[List[Tuple[str, str, str]], List[str]]:
+    labels_dir: Optional[str] = None,
+    label_suffix: str = "",
+) -> Tuple[List[Tuple[str, str, Optional[str], str]], List[Tuple[str, str]]]:
     """按相对路径 stem 配对，返回 (pairs, missing)。
 
-    pairs 元素：(img_path, mask_path, out_stem)
+    pairs 元素：(img_path, mask_path, label_path, out_stem)
+        label_path 在未提供 labels_dir 时为 None。
+    missing 元素：(img_path, 原因)，如 "缺少 mask" / "缺少标签"。
     out_stem 是相对 images_dir 去掉扩展名的路径，用于镜像输出目录。
     """
     imgs = _list_images(images_dir)
-    same_dir = os.path.abspath(images_dir) == os.path.abspath(masks_dir)
-    pairs: List[Tuple[str, str, str]] = []
-    missing: List[str] = []
+    images_abs = os.path.abspath(images_dir)
+
+    # 同目录 + 后缀模式：跳过 mask / 标签文件自身
+    skip_suffixes: List[str] = []
+    if images_abs == os.path.abspath(masks_dir) and mask_suffix:
+        skip_suffixes.append(mask_suffix)
+    # labels 与图像同目录（或未指定 labels 时）说明后缀文件就混在图像目录中，
+    # 需要显式跳过；labels 在独立目录时不影响图像枚举。
+    labels_share_images = labels_dir is None or images_abs == os.path.abspath(labels_dir)
+    if labels_share_images and label_suffix:
+        skip_suffixes.append(label_suffix)
+
+    pairs: List[Tuple[str, str, Optional[str], str]] = []
+    missing: List[Tuple[str, str]] = []
 
     for img_path in imgs:
         rel = os.path.relpath(img_path, images_dir)
         stem, _ext = os.path.splitext(rel)
-        # 同目录 + 后缀模式：跳过 mask 文件自身
-        if same_dir and mask_suffix and stem.endswith(mask_suffix):
+        if any(stem.endswith(s) for s in skip_suffixes):
             continue
-        target_stem = stem + mask_suffix
-        found = None
-        for ext in IMAGE_EXTS:
-            cand = os.path.join(masks_dir, target_stem + ext)
-            if os.path.exists(cand):
-                found = cand
-                break
-        if found:
-            pairs.append((img_path, found, stem))
-        else:
-            missing.append(img_path)
+
+        mask_path = _find_companion(masks_dir, stem + mask_suffix)
+        if mask_path is None:
+            missing.append((img_path, "缺少 mask"))
+            continue
+
+        label_path: Optional[str] = None
+        if labels_dir is not None:
+            label_path = _find_companion(labels_dir, stem + label_suffix)
+            if label_path is None:
+                missing.append((img_path, "缺少标签"))
+                continue
+
+        pairs.append((img_path, mask_path, label_path, stem))
     return pairs, missing
 
 
@@ -180,20 +228,27 @@ def build_pairs(
 # ------------------------------------------------------------------
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="印章图像+mask：先 pad 成正方形，再 resize 到指定尺寸（默认 256x256）"
+        description="印章图像+mask（+可选标签）：先 pad 成正方形，再 resize 到指定尺寸（默认 256x256）"
     )
     parser.add_argument("--images", required=True, help="印章图像文件夹")
     parser.add_argument("--masks", required=True, help="印章 mask 文件夹")
+    parser.add_argument("--labels", default=None,
+                        help="标签图像文件夹（可选；按 stem 与图像/mask 同步处理）")
     parser.add_argument("-o", "--output", default="pad_to_square", help="输出根目录")
     parser.add_argument("--size", type=int, default=256, help="输出边长（默认 256）")
     parser.add_argument("--image-fill", type=int, default=255,
                         help="图像 pad 填充值（默认 255 白）")
     parser.add_argument("--mask-fill", type=int, default=0,
                         help="mask pad 填充值（默认 0 黑；若 mask 白=背景黑=印章请设 255）")
+    parser.add_argument("--label-fill", type=int, default=255,
+                        help="标签 pad 填充值（默认 255，常用作忽略区；按标签约定可改 0）")
     parser.add_argument("--mask-suffix", default="",
                         help="mask 文件名相对图像的额外后缀，例如 _mask")
+    parser.add_argument("--label-suffix", default="",
+                        help="标签文件名相对图像的额外后缀，例如 _label")
     parser.add_argument("--out-images", default="images", help="输出图像子目录名")
     parser.add_argument("--out-masks", default="masks", help="输出 mask 子目录名")
+    parser.add_argument("--out-labels", default="labels", help="输出标签子目录名")
     parser.add_argument("-j", "--workers", type=int, default=1, help="进程数")
     args = parser.parse_args()
 
@@ -203,16 +258,22 @@ def main() -> None:
         raise NotADirectoryError("图像文件夹不存在: {}".format(args.images))
     if not os.path.isdir(args.masks):
         raise NotADirectoryError("mask 文件夹不存在: {}".format(args.masks))
+    if args.labels is not None and not os.path.isdir(args.labels):
+        raise NotADirectoryError("标签文件夹不存在: {}".format(args.labels))
 
-    pairs, missing = build_pairs(args.images, args.masks, args.mask_suffix)
+    pairs, missing = build_pairs(
+        args.images, args.masks, args.mask_suffix,
+        labels_dir=args.labels, label_suffix=args.label_suffix,
+    )
     if not pairs:
         raise ValueError(
-            "没有找到匹配的图像/mask 对。请检查文件名、--mask-suffix，或 --images/--masks 目录。"
+            "没有找到匹配的图像/mask/标签对。请检查文件名、--mask-suffix / --label-suffix，"
+            "或 --images/--masks/--labels 目录。"
         )
     if missing:
-        print("警告: {} 张图像找不到对应 mask（已跳过）".format(len(missing)))
-        for p in missing[:5]:
-            print("  " + p)
+        print("警告: {} 张图像缺少配对文件（已跳过）".format(len(missing)))
+        for p, reason in missing[:5]:
+            print("  {}（{}）".format(p, reason))
         if len(missing) > 5:
             print("  ...")
 
@@ -221,12 +282,20 @@ def main() -> None:
     os.makedirs(out_images_dir, exist_ok=True)
     os.makedirs(out_masks_dir, exist_ok=True)
 
+    out_labels_dir: Optional[str] = None
+    if args.labels is not None:
+        out_labels_dir = os.path.join(args.output, args.out_labels)
+        os.makedirs(out_labels_dir, exist_ok=True)
+
     tasks = []
-    for img_path, mask_path, stem in pairs:
+    for img_path, mask_path, label_path, stem in pairs:
         img_out = os.path.join(out_images_dir, stem + ".png")
         mask_out = os.path.join(out_masks_dir, stem + ".png")
-        tasks.append((img_path, mask_path, img_out, mask_out,
-                      args.size, args.image_fill, args.mask_fill))
+        label_out = None
+        if label_path is not None and out_labels_dir is not None:
+            label_out = os.path.join(out_labels_dir, stem + ".png")
+        tasks.append((img_path, mask_path, label_path, img_out, mask_out, label_out,
+                      args.size, args.image_fill, args.mask_fill, args.label_fill))
 
     failed: List[Tuple[str, str]] = []
     ok = 0
@@ -250,6 +319,8 @@ def main() -> None:
     print("处理完成：成功 {} / 共 {}，失败 {}".format(ok, len(tasks), len(failed)))
     print("输出图像: {}".format(os.path.abspath(out_images_dir)))
     print("输出 mask: {}".format(os.path.abspath(out_masks_dir)))
+    if out_labels_dir is not None:
+        print("输出标签: {}".format(os.path.abspath(out_labels_dir)))
     if failed:
         print("失败明细:")
         for src, err in failed:
